@@ -3,9 +3,13 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/619c39f6eac5d1ed6b8f073a9414baf7034b2356";
+    toolchainSource = {
+      url = "github:IgneousRed/odin-lint/6cca8868fa34b8ddd291e358ae640571a60c80e4";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, toolchainSource }:
     let
       supportedSystems = [ "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
@@ -48,7 +52,7 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          toolchain = import ./nix/llvm23/llvm23-toolchain.nix { inherit pkgs; };
+          toolchain = import "${toolchainSource}/nix/llvm23/llvm23-toolchain.nix" { inherit pkgs; };
           odinFuzzPkg = mkOdinFuzz {
             inherit pkgs;
             inherit (toolchain) odin llvmPackages;
