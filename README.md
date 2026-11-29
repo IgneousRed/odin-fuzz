@@ -15,7 +15,7 @@ Only failures that reproduce with the exact same diagnostic identity and failing
 One-time system prerequisites (no third-party Python packages, credentials, sibling checkouts, or pre-existing caches required):
 
 1. **macOS 26+ (`aarch64-darwin`)** with `/usr/bin/sandbox-exec`. Apple Silicon macOS is the only supported host platform.
-2. **Nix** (with flakes enabled) to provide the locked **Odin** (`dev-2026-11a:9a6991685`), matching **LLVM 23.1.6** (`clang`, `llvm-symbolizer`, `dsymutil`, `llvm-nm`), and **Python 3.15.2** toolchain via the pinned `toolchainSource` flake input (`IgneousRed/odin-lint`).
+2. **Nix** (with flakes enabled) to provide the locked **Odin** (`dev-2026-11a:9a6991685`), matching **LLVM 23.1.6** (`clang`, `llvm-symbolizer`, `dsymutil`, `llvm-nm`), and **Python 3.15.2** toolchain via the pinned `nix-deps` flake input (`IgneousRed/nix-deps`).
 
 ```sh
 nix run . -- doctor

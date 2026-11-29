@@ -1,42 +1,47 @@
 {
   "nodes": {
+    "nix-deps": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1795954993,
+        "narHash": "sha256-cem3UCrO4FNsiMRRaTMFfZgWzwW4Jjjg26ZplFYc6YY=",
+        "owner": "IgneousRed",
+        "repo": "nix-deps",
+        "rev": "0ff556455c9be6bba296dc4bc8da5179b7932f2a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "IgneousRed",
+        "repo": "nix-deps",
+        "rev": "0ff556455c9be6bba296dc4bc8da5179b7932f2a",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1795371335,
-        "narHash": "sha256-oa2P5WZer1A4wuhatl92JyHHEjrrOdIyuvTuI5LUi9Q=",
+        "lastModified": 1795897506,
+        "narHash": "sha256-8omOVUM/+vAkYC4l6/ahB3tEN8S4+nAvGnVrnP8Dw+Q=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "619c39f6eac5d1ed6b8f073a9414baf7034b2356",
+        "rev": "9de57ddbd4f8f6001f08020a2db0187e2e499888",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "619c39f6eac5d1ed6b8f073a9414baf7034b2356",
+        "rev": "9de57ddbd4f8f6001f08020a2db0187e2e499888",
         "type": "github"
       }
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs",
-        "toolchainSource": "toolchainSource"
-      }
-    },
-    "toolchainSource": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1795786819,
-        "narHash": "sha256-dkWpSLZFDXKOEcpzyBLoM8RLJNNkzILF0tPwJRvVzEA=",
-        "owner": "IgneousRed",
-        "repo": "odin-lint",
-        "rev": "6cca8868fa34b8ddd291e358ae640571a60c80e4",
-        "type": "github"
-      },
-      "original": {
-        "owner": "IgneousRed",
-        "repo": "odin-lint",
-        "rev": "6cca8868fa34b8ddd291e358ae640571a60c80e4",
-        "type": "github"
+        "nix-deps": "nix-deps",
+        "nixpkgs": [
+          "nix-deps",
+          "nixpkgs"
+        ]
       }
     }
   },

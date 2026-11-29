@@ -2,14 +2,11 @@
   description = "odin-fuzz: automated integration and invariant testing for Odin applications on macOS";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/619c39f6eac5d1ed6b8f073a9414baf7034b2356";
-    toolchainSource = {
-      url = "github:IgneousRed/odin-lint/6cca8868fa34b8ddd291e358ae640571a60c80e4";
-      flake = false;
-    };
+    nix-deps.url = "github:IgneousRed/nix-deps/0ff556455c9be6bba296dc4bc8da5179b7932f2a";
+    nixpkgs.follows = "nix-deps/nixpkgs";
   };
 
-  outputs = { self, nixpkgs, toolchainSource }:
+  outputs = { self, nix-deps, nixpkgs }:
     let
       supportedSystems = [ "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
@@ -34,7 +31,7 @@
           llvmPackages,
           python3 ? pkgs.python315,
           src ? cleanSrc,
-          version ? "0.5.0",
+          version ? "0.6.0",
           patches ? [ ],
         }:
         pkgs.callPackage ./nix/package.nix {
@@ -51,8 +48,8 @@
       mkContext =
         system:
         let
-          pkgs = import nixpkgs { inherit system; };
-          toolchain = import "${toolchainSource}/nix/llvm23/llvm23-toolchain.nix" { inherit pkgs; };
+          pkgs = nix-deps.lib.pkgs.${system};
+          toolchain = nix-deps.lib.toolchain.${system};
           odinFuzzPkg = mkOdinFuzz {
             inherit pkgs;
             inherit (toolchain) odin llvmPackages;
