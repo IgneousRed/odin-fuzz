@@ -65,8 +65,11 @@ Run verification commands through the canonical Nix launcher (`scripts/dev`), wh
 
 ```sh
 scripts/dev odin check src -vet -vet-tabs -vet-using-param -vet-nil-deref -vet-uninitialized -vet-atomic-access -strict-style -warnings-as-errors -vet-unused-procedures -vet-packages:src,effects,functions,state -strict-style-packages:src,effects,functions,state
+scripts/dev python3 -B scripts/test-dev.py
 scripts/dev python3 -m unittest -v tests/test_odin_fuzz.py
 ```
+
+The vendored launcher executables (`scripts/dev` and `scripts/environment-exec.py`) come from `nix-project-dev`, pinned in `nix-project-dev.lock.json` (included in source exports; runtime activation does not read the lock or require `nix-project-dev`). `scripts/test-dev.py` checks vendored bytes and executable modes offline against `nix-project-dev.lock.json` alongside retained-capture and privacy/shell contracts, while common launcher behavior is tested in `nix-project-dev`'s `tests/test_launcher.py`. Maintainers update the vendored launcher via `nix-project-dev`'s `scripts/sync update CONSUMER --revision FULL_COMMIT --output NEW_REVIEW_WORKTREE` rather than editing the vendored executables directly.
 
 Before every commit, run the read-only dependency freshness check (reports available upstream updates without mutating locks; fails on network errors):
 
