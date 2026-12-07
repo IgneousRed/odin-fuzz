@@ -4,11 +4,11 @@ package functions
 
 // ---------------- Odin ----------------
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:odin/ast"
 import "core:odin/parser"
 import "core:odin/tokenizer"
+import "core:reflect"
 import "core:strconv"
 import "core:strings"
 
@@ -244,22 +244,11 @@ inspect_decls :: proc(result: ^state.Source, stmts: []^ast.Stmt) {
 						if field == nil || len(ss.fields) >= MAX_SCHEMA_ITEMS {break}
 						tname := expr_type_name(field.type)
 						json_name := ""
-						json_skip := false
 						if tag_val, ok := unquote_literal(field.tag.text); ok {
-							if pos := strings.index(tag_val, `json:"`); pos >= 0 {
-								rest := tag_val[pos+6:]
-								if end := strings.index_byte(rest, '"'); end >= 0 {
-									spec := rest[:end]
-									if comma := strings.index_byte(spec, ','); comma >= 0 {spec = spec[:comma]}
-									if spec == "-" {
-										json_skip = true
-									} else if spec != "" {
-										json_name = spec
-									}
-								}
-							}
+							json_name = reflect.struct_tag_get(reflect.Struct_Tag(tag_val), "json")
+							if comma := strings.index_byte(json_name, ','); comma >= 0 {json_name = json_name[:comma]}
 						}
-						if json_skip {continue}
+						if json_name == "-" {continue}
 						for fname_expr in field.names {
 							if len(ss.fields) >= MAX_SCHEMA_ITEMS {break}
 							fident, ok := fname_expr.derived.(^ast.Ident)
@@ -364,7 +353,7 @@ collect_branches :: proc(out: ^[dynamic]state.Branch_Site, path: string, stmts: 
 						}
 						site := state.Branch_Site{
 							path       = path,
-							line       = node.pos.line,
+							line       = clause.pos.line,
 							body_start = body_start,
 							body_end   = body_end,
 							kind       = "case",
@@ -466,14 +455,7 @@ parse_error :: proc(pos: tokenizer.Pos, message: string, args: ..any) {
 @(private = "file")
 unquote_literal :: proc(raw: string) -> (string, bool) {
 	if len(raw) < 2 {return "", false}
-	if raw[0] == '`' && raw[len(raw)-1] == '`' {
-		return raw[1:len(raw)-1], true
-	}
-	if raw[0] == '"' && raw[len(raw)-1] == '"' {
-		value: string
-		if json.unmarshal(transmute([]u8)raw, &value) == nil {
-			return value, true
-		}
-	}
-	return "", false
+	if (raw[0] != '`' && raw[0] != '"') || raw[len(raw)-1] != raw[0] {return "", false}
+	value, _, ok := strconv.unquote_string(raw)
+	return value, ok
 }

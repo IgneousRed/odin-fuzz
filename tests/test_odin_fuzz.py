@@ -1607,6 +1607,72 @@ main :: proc() {
                 self.assertEqual(summary["applications"][0]["coverage_mode"], "llvm_sancov")
                 self.assertGreater(summary["applications"][0]["first_party_edges_hit"], 0)
 
+    def test_scan_schema_tags_string_escapes_and_case_lines(self):
+        source = r'''package fixture
+import "core:os"
+
+Mode :: enum {Boot, Run = 7}
+Config :: struct {
+	renamed: string `notjson:"wrong" json:"payload,omitempty"`,
+	ordinary: int `notjson:"-"`,
+	annotated: string `note:"has json:\"inside\"" json:"actual"`,
+	skipped: int `json:"-"`,
+	default_key: int `json:",omitempty"`,
+	escaped: string "json:\x22hex_name\x22",
+	mode: Mode,
+}
+
+main :: proc() {
+	_, _ = os.lookup_env("APP\x5fMODE", context.allocator)
+	_, _ = os.read_entire_file("config\x2ejson", context.allocator)
+	if os.args[1] == "cmd\x2drun" {
+		_ = "\U0001F680"
+		_ = `raw\value`
+		_ = "line\nvalue"
+	}
+	switch os.args[1] {
+	case "first":
+		_ = 1
+	case "second":
+		_ = 2
+	}
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "proj"
+            work = Path(td) / "work"
+            write_files(proj, {"main.odin": source})
+            scan = run_cli("scan", proj, "--work-dir", work)
+            self.assertEqual(scan.returncode, 0, scan.stderr)
+            src = json.loads(scan.stdout)["sources"][0]
+            self.assertEqual(src["error"], "")
+
+            schema = next(s for s in src["structs"] if s["name"] == "Config")
+            self.assertEqual(
+                {f["name"]: f["type_name"] for f in schema["fields"]},
+                {
+                    "payload": "string",
+                    "ordinary": "int",
+                    "actual": "string",
+                    "default_key": "int",
+                    "hex_name": "string",
+                    "mode": "Mode",
+                },
+            )
+            self.assertEqual(src["enums"], [{"name": "Mode", "variants": ["Boot", "Run"]}])
+            self.assertEqual(src["env_names"], ["APP_MODE"])
+            self.assertEqual(src["filenames"], ["config.json"])
+            self.assertTrue({"cmd-run", "🚀", r"raw\value", "line\nvalue"}.issubset(src["literals"]))
+
+            if_branch = next(b for b in src["branches"] if b["kind"] == "if")
+            self.assertEqual(if_branch["strings"], ["cmd-run"])
+
+            cases = [b for b in src["branches"] if b["kind"] == "case"]
+            expected_lines = [i for i, line in enumerate(source.splitlines(), 1) if line.strip().startswith("case ")]
+            self.assertEqual([b["line"] for b in cases], expected_lines)
+            self.assertEqual([b["body_start"] for b in cases], [line + 1 for line in expected_lines])
+            self.assertEqual([b["strings"] for b in cases], [["first"], ["second"]])
+
 
 if __name__ == "__main__":
     unittest.main()

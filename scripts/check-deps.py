@@ -159,7 +159,11 @@ def latest(entry):
         return value, value
     if kind == "maven":
         url = public_url(entry)
-        metadata = ET.fromstring(fetch(url, "application/xml"))
+        document = fetch(url, "application/xml")
+        try:
+            metadata = ET.fromstring(document)
+        except LookupError as error:
+            raise ValueError("unsupported Maven metadata encoding: " + str(error)) from error
         versions = [node.text.strip() for node in metadata.findall("./versioning/versions/version") if node.text]
         release = metadata.findtext("./versioning/release")
         if release:

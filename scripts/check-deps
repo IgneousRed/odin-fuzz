@@ -78,7 +78,13 @@ metadata=$("$project_root/scripts/dev" --eval "$interface.metadata" --json \
     --option allow-import-from-derivation false) || fail 'cannot evaluate dependency update metadata'
 unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
 if printf '%s\n' "$metadata" | "$python" -I "$project_root/scripts/check-deps.py" --metadata-stdin "$@"; then
-    "$nix_store" --add-root "$work/check-deps-python" --indirect --realise "$selected" \
+    cache_root="$work/check-deps-python"
+    # Nix refuses to replace dangling roots. Only discard a stale generated
+    # symlink after success; the invocation's private root still retains Python.
+    if [ -L "$cache_root" ] && [ ! -e "$cache_root" ]; then
+        rm -f -- "$cache_root"
+    fi
+    "$nix_store" --add-root "$cache_root" --indirect --realise "$selected" \
         --option max-jobs 0 --option builders '' >/dev/null \
         || fail 'cannot retain the verified checker Python'
 else

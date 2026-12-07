@@ -189,6 +189,38 @@ class DependencyProtocolTests(unittest.TestCase):
                     self.assertIn("IncompleteRead", errors.getvalue())
                 self.assertNotIn("Traceback", output.getvalue() + errors.getvalue())
 
+    def test_unknown_xml_encoding_preserves_complete_cli_reports(self):
+        document = {"schema": 1, "dependencies": [
+            {"name": "first", "current": "1.0", "kind": "npm", "package": "first"},
+            {"name": "middle", "current": "1.0", "kind": "maven",
+             "url": "https://example.invalid/metadata.xml"},
+            {"name": "last", "current": "1.0", "kind": "npm", "package": "last"},
+        ]}
+        responses = [b'{"version":"1.0.0"}',
+                     b'<?xml version="1.0" encoding="unsupported-encoding"?><metadata/>',
+                     b'{"version":"1.0.0"}']
+        for arguments in (["--metadata-stdin", "--json"], ["--metadata-stdin"]):
+            with self.subTest(arguments=arguments), \
+                 mock.patch("sys.stdin", io.StringIO(json.dumps(document))), \
+                 mock.patch.object(CHECKER, "fetch", side_effect=responses) as fetch, \
+                 contextlib.redirect_stdout(io.StringIO()) as output, \
+                 contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(CHECKER.main(arguments), 2)
+                self.assertEqual(fetch.call_count, 3)
+                if "--json" in arguments:
+                    report = json.loads(output.getvalue())
+                    self.assertEqual([item["name"] for item in report["dependencies"]],
+                                     ["first", "middle", "last"])
+                    self.assertEqual([item["status"] for item in report["dependencies"]],
+                                     ["current", "error", "current"])
+                    self.assertIn("encoding", report["dependencies"][1]["error"])
+                    self.assertEqual(errors.getvalue(), "")
+                else:
+                    self.assertEqual([line.split()[1].rstrip(":") for line in output.getvalue().splitlines()],
+                                     ["first", "last"])
+                    self.assertIn("ERROR middle:", errors.getvalue())
+                    self.assertIn("encoding", errors.getvalue())
+
 
 class DependencyRedirectTests(unittest.TestCase):
     def test_runtime_opener_replaces_the_default_redirect_handler(self):
@@ -316,6 +348,8 @@ elif mode == 'nix-store':
         assert args[args.index('max-jobs') + 1] == '0'
         target = pathlib.Path(args[args.index('--realise') + 1])
         assert target.is_dir()
+        link = pathlib.Path(args[1])
+        if link.is_symlink() and not link.exists(): raise SystemExit(8)
         publish(args[1], target)
 elif mode == 'python3':
     entry['python'] = sys.argv[0]
@@ -421,6 +455,21 @@ class CheckerEntrypointTests(unittest.TestCase):
         result = self.run_checker()
         self.assertEqual(result.returncode, 2)
         self.assertIn('cannot download the pinned Python binary', result.stderr)
+
+    def test_successful_check_replaces_a_dangling_cache_root(self):
+        self.install(self.fallback)
+        self.cache.parent.mkdir(parents=True)
+        missing = self.root / 'removed-python'
+        self.cache.symlink_to(missing)
+        failed = self.run_checker(extra={'CHECKER_FIXTURE_STATUS': '2'})
+        self.assertEqual(failed.returncode, 2)
+        self.assertEqual(self.cache.readlink(), missing)
+        result = self.run_checker()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cache.resolve(), self.fallback.parent.parent)
+        self.assertFalse(missing.exists())
+        self.assertFalse(self.events('nix'))
+        self.assertEqual(list((self.root / '.work/nix').glob('check-deps.*')), [])
 
     def test_preferred_requires_validity_and_success_before_cache_switch(self):
         self.install(self.fallback)

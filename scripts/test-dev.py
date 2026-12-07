@@ -98,6 +98,12 @@ ln -s "$5" "$2"
                               cwd=self.directory, env=self.exported,
                               text=True, capture_output=True, timeout=10)
 
+    def retain(self, link):
+        return subprocess.run([str(self.project / 'scripts/retain-nix-environment'), str(link)],
+                              cwd=self.directory,
+                              env=self.exported | {'PROJECT_NIX_ENVIRONMENT': str(self.environment)},
+                              text=True, capture_output=True, timeout=10)
+
     def test_no_command_enters_selected_shell_with_markers_and_stdin(self):
         shell = self.environment / 'bin/locked-shell'
         shell.write_text('#!/bin/sh\nset -eu\nIFS= read -r line\n'
@@ -137,16 +143,59 @@ ln -s "$5" "$2"
         capture = self.directory / 'new capture'
         capture.mkdir()
         link = capture / 'nix-environment'
-        command = [str(self.project / 'scripts/retain-nix-environment'), str(link)]
-        environment = self.exported | {'PROJECT_NIX_ENVIRONMENT': str(self.environment)}
-        result = subprocess.run(command, env=environment, text=True, capture_output=True, timeout=10)
+        result = self.retain(link)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(link.resolve(), self.environment)
         self.assertEqual(self.store_arguments.read_text().splitlines(),
                          ['--add-root', str(link), '--indirect', '--realise', str(self.environment)])
-        result = subprocess.run(command, env=environment, text=True, capture_output=True, timeout=10)
+        result = self.retain(link)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(link.resolve(), self.environment)
+
+    def test_capture_root_preserves_path_components_with_trailing_newlines(self):
+        for parent_name, link_name in (('capture', 'nix-environment\n'),
+                                       ('capture\n', 'nix-environment'),
+                                       ('capture\n\n', 'nix-environment\n\n')):
+            with self.subTest(parent=parent_name, name=link_name):
+                capture = self.directory / parent_name
+                capture.mkdir()
+                link = capture / link_name
+                result = self.retain(link)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(), self.environment)
+                self.assertEqual(list(capture.iterdir()), [link])
+
+    def test_capture_root_preserves_relative_paths_and_resolves_parent_symlinks(self):
+        capture = self.directory / 'capture parent'
+        capture.mkdir()
+        (self.directory / 'alias').symlink_to(capture, target_is_directory=True)
+        for argument, link in (('relative-root', self.directory / 'relative-root'),
+                               ('alias/nix-environment///', capture / 'nix-environment')):
+            with self.subTest(argument=argument):
+                result = self.retain(argument)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(link.resolve(), self.environment)
+                self.assertEqual(self.store_arguments.read_text().splitlines(),
+                                 ['--add-root', str(link), '--indirect', '--realise',
+                                  str(self.environment)])
+
+    def test_existing_capture_entries_remain_untouched(self):
+        file = self.directory / 'existing file'
+        file.write_text('retained content\n')
+        directory = self.directory / 'existing directory'
+        directory.mkdir()
+        dangling = self.directory / 'dangling root\n'
+        dangling.symlink_to(self.directory / 'missing environment')
+        for path in (file, directory, dangling):
+            with self.subTest(path=path.name):
+                result = self.retain(path)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('existing captures are not modified', result.stderr)
+                self.assertFalse(self.store_arguments.exists())
+        self.assertEqual(file.read_text(), 'retained content\n')
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(dangling.readlink(), self.directory / 'missing environment')
 
 
 if __name__ == '__main__':

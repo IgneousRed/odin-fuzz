@@ -14,12 +14,21 @@ case "$PROJECT_NIX_ENVIRONMENT" in
     *) fail 'PROJECT_NIX_ENVIRONMENT must be absolute' ;;
 esac
 [ -f "$PROJECT_NIX_ENVIRONMENT/share/project-environment.json" ] || fail 'the active project environment is unavailable'
-parent=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P)
-name=$(basename -- "$1")
+# Split in the shell: command substitution strips trailing newlines from names.
+capture=$1
+while [ "${capture%/}" != "$capture" ]; do
+    capture=${capture%/}
+done
+case "$capture" in
+    */*) parent=${capture%/*}; name=${capture##*/}; parent=${parent:-/} ;;
+    *) parent=.; name=$capture ;;
+esac
 case "$name" in
     ''|.|..) fail 'select one new capture root link' ;;
 esac
-target="$parent/$name"
+# The final slash preserves any trailing newline in the physical directory name.
+parent=$(CDPATH= cd -P -- "$parent" && printf '%s/' "$PWD")
+target="$parent$name"
 if [ -e "$target" ] || [ -L "$target" ]; then
     fail 'the capture root already exists; existing captures are not modified'
 fi
