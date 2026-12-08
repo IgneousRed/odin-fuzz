@@ -14,7 +14,7 @@ if os.environ.get("ODIN_FUZZ_PACKAGED") != "1" or not str(HERE).startswith("/nix
     )
     raise SystemExit(2)
 
-sys.path.insert(0, str(HERE.parent / "tools"))
+sys.path.insert(0, str(HERE.parent / "tool"))
 from odin_fuzz import main
 
 if __name__ == "__main__":

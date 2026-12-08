@@ -6,7 +6,7 @@
   odin,
   llvmPackages,
   src,
-  version ? "0.6.0",
+  version ? "0.7.0",
   patches ? [ ],
 }:
 
@@ -50,10 +50,10 @@ llvmPackages.stdenv.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/bin" "$out/libexec" "$out/share/odin-fuzz/tools"
+    mkdir -p "$out/bin" "$out/libexec" "$out/share/odin-fuzz/tool"
     install -m 0755 odin-fuzz-scan "$out/libexec/odin-fuzz-scan"
     install -m 0755 odin-fuzz "$out/share/odin-fuzz/odin-fuzz"
-    install -m 0644 tools/odin_fuzz.py "$out/share/odin-fuzz/tools/odin_fuzz.py"
+    install -m 0644 tool/odin_fuzz.py "$out/share/odin-fuzz/tool/odin_fuzz.py"
     cp -r src "$out/share/odin-fuzz/src"
 
     makeWrapper "${python3}/bin/python3" "$out/bin/odin-fuzz" \

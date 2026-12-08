@@ -469,7 +469,7 @@ main :: proc() {{
             self.assertEqual(bad_ols.returncode, 2)
 
     def test_step_symlink_escape_and_hostile_workspace_nodes(self):
-        sys.path.insert(0, str(ROOT / "tools"))
+        sys.path.insert(0, str(ROOT / "tool"))
         import odin_fuzz
 
         with tempfile.TemporaryDirectory() as td:
@@ -1106,7 +1106,7 @@ main :: proc() {
         import signal
         import socket
         import threading
-        sys.path.insert(0, str(ROOT / "tools"))
+        sys.path.insert(0, str(ROOT / "tool"))
         import odin_fuzz
 
         # 1. reproduce must reject symlinked replay/, finding.json, or case.json without touching targets.
@@ -1428,7 +1428,7 @@ main :: proc() {
 
     def test_nix_toolchain_sandbox_and_scanner_resolution(self):
         from unittest import mock
-        sys.path.insert(0, str(ROOT / "tools"))
+        sys.path.insert(0, str(ROOT / "tool"))
         import odin_fuzz
 
         # 1. Clean-shell direct checkout invocation fails closed with exit 2 (no overrides, no local scanner build).
@@ -1534,7 +1534,7 @@ main :: proc() {
 
     def test_explore_thread_count_option_validation_and_forwarding(self):
         from unittest import mock
-        sys.path.insert(0, str(ROOT / "tools"))
+        sys.path.insert(0, str(ROOT / "tool"))
         import odin_fuzz
 
         # 1. Stand-in proof: build_application forwards -thread-count:1 in both LLVM-IR and fallback builds,

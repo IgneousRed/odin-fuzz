@@ -57,24 +57,25 @@ Common options:
 ## Project adoption and documentation
 
 - See [GUIDE.md](GUIDE.md) for the self-contained target adoption checklist, minimal `odin-fuzz.json` reference, and two-stage verification/triage workflow.
-- See [docs/behavior.md](docs/behavior.md) for architecture details, sandbox containment boundaries, replay verification, finding-bundle sharing notes, and known limitations. Only run `odin-fuzz` on trusted projects.
+- See [doc/behavior.md](doc/behavior.md) for architecture details, sandbox containment boundaries, replay verification, finding-bundle sharing notes, and known limitations. Only run `odin-fuzz` on trusted projects.
 
 ## Development verification
 
-Run verification commands through the canonical Nix launcher (`scripts/dev`), which realizes the locked toolchain into `.work/nix/environment`:
+Run verification commands through the canonical Nix launcher (`tool/dev`), which realizes the locked toolchain into `.work/nix/environment`:
 
 ```sh
-scripts/dev odin check src -vet -vet-tabs -vet-using-param -vet-nil-deref -vet-uninitialized -vet-atomic-access -strict-style -warnings-as-errors -vet-unused-procedures -vet-packages:src,effects,functions,state -strict-style-packages:src,effects,functions,state
-scripts/dev python3 -B scripts/test-dev.py
-scripts/dev python3 -m unittest -v tests/test_odin_fuzz.py
+./tool/dev odin check src -vet -vet-tabs -vet-using-param -vet-nil-deref -vet-uninitialized -vet-atomic-access -strict-style -warnings-as-errors -vet-unused-procedures -vet-packages:src,effects,functions,state -strict-style-packages:src,effects,functions,state
+./tool/dev python3 -B test/test_dev.py
+./tool/dev python3 -m unittest -v test/test_odin_fuzz.py
 ```
 
-The vendored launcher executables (`scripts/dev` and `scripts/environment-exec.py`) come from `nix-project-dev`, pinned in `nix-project-dev.lock.json` (included in source exports; runtime activation does not read the lock or require `nix-project-dev`). `scripts/test-dev.py` checks vendored bytes and executable modes offline against `nix-project-dev.lock.json` alongside retained-capture and privacy/shell contracts, while common launcher behavior is tested in `nix-project-dev`'s `tests/test_launcher.py`. Maintainers update the vendored launcher via `nix-project-dev`'s `scripts/sync update CONSUMER --revision FULL_COMMIT --output NEW_REVIEW_WORKTREE` rather than editing the vendored executables directly.
+The vendored launcher executables (`tool/dev` and `tool/environment-exec.py`) come from `nix-deps` (`nix-project-dev`), pinned in `nix-project-dev.lock.json` (included in source exports; runtime activation does not read the lock or require `nix-deps`). `test/test_dev.py` checks vendored bytes and executable modes offline against `nix-project-dev.lock.json` alongside retained-capture and privacy/shell contracts, while common launcher behavior is tested in `nix-deps`'s `test/test_launcher.py`. Maintainers update the vendored launcher via `nix-deps`'s `tool/sync update CONSUMER --revision FULL_COMMIT --output NEW_REVIEW_WORKTREE` rather than editing the vendored executables directly.
 
-Before every commit, run the read-only dependency freshness check (reports available upstream updates without mutating locks; fails on network errors):
+Before every commit, run the shared publication audit and read-only dependency freshness check (reports available upstream updates without mutating locks; fails on network errors):
 
 ```sh
-scripts/check-deps
+./tool/dev check-publication --staged
+./tool/dev check-deps
 ```
 
 ## License
