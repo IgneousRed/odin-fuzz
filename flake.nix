@@ -2,7 +2,7 @@
   description = "odin-fuzz: automated integration and invariant testing for Odin applications on macOS";
 
   inputs = {
-    nix-deps.url = "github:IgneousRed/nix-deps/0ff556455c9be6bba296dc4bc8da5179b7932f2a";
+    nix-deps.url = "github:IgneousRed/nix-deps/edc0d5056a495abe2a5600940b1be4be203a5431";
     nixpkgs.follows = "nix-deps/nixpkgs";
   };
 
@@ -10,14 +10,15 @@
     let
       supportedSystems = [ "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
-      flakeLock = builtins.fromJSON (builtins.readFile ./flake.lock);
+      projectVersion = nixpkgs.lib.strings.trim (builtins.readFile ./VERSION);
 
       cleanSrc = nixpkgs.lib.fileset.toSource {
         root = ./.;
         fileset = nixpkgs.lib.fileset.unions [
           ./odin-fuzz
-          ./tools/odin_fuzz.py
+          ./tool/odin_fuzz.py
           ./src
+          ./VERSION
           ./LICENSE
           ./GUIDE.md
           ./README.md
@@ -31,7 +32,7 @@
           llvmPackages,
           python3 ? pkgs.python315,
           src ? cleanSrc,
-          version ? "0.6.0",
+          version ? projectVersion,
           patches ? [ ],
         }:
         pkgs.callPackage ./nix/package.nix {
@@ -55,50 +56,18 @@
             inherit (toolchain) odin llvmPackages;
             python3 = toolchain.python;
           };
-          updates = {
-            schema = 1;
-            dependencies = [
-              {
-                name = "nixpkgs";
-                current = flakeLock.nodes.nixpkgs.locked.rev;
-                kind = "github-revision";
-                repository = "${flakeLock.nodes.nixpkgs.locked.owner}/${flakeLock.nodes.nixpkgs.locked.repo}";
-                ref = "nixpkgs-unstable";
-              }
-              {
-                name = "odin";
-                current = toolchain.odin.version;
-                kind = "github-release";
-                repository = "odin-lang/Odin";
-              }
-            ];
-          };
         in
         {
           inherit
             pkgs
             toolchain
             odinFuzzPkg
-            updates
             ;
         };
     in
     {
       lib = {
         inherit mkOdinFuzz;
-        dependencyCheck = forAllSystems (
-          system:
-          let
-            ctx = mkContext system;
-            interpreter = ctx.pkgs.python315;
-          in
-          {
-            inherit interpreter;
-            python = "${interpreter}/bin/python3";
-            preferredPython = "${ctx.toolchain.python}/bin/python3";
-            metadata = ctx.updates;
-          }
-        );
       };
 
       packages = forAllSystems (
@@ -115,16 +84,14 @@
               unset = [ ];
             }
           );
-          updateManifest = ctx.pkgs.writeTextDir "share/dependency-updates.json" (
-            builtins.toJSON ctx.updates
-          );
           devPackages = [
             ctx.toolchain.odin
             ctx.toolchain.llvmPackages.clang
             ctx.toolchain.llvmPackages.llvm
             ctx.toolchain.python
+            nix-deps.packages.${system}.check-deps
+            nix-deps.packages.${system}.check-publication
             envManifest
-            updateManifest
           ];
         in
         {
@@ -164,6 +131,8 @@
               ctx.toolchain.llvmPackages.clang
               ctx.toolchain.llvmPackages.llvm
               ctx.toolchain.python
+              nix-deps.packages.${system}.check-deps
+              nix-deps.packages.${system}.check-publication
             ];
             ODIN = "${ctx.toolchain.odin}/bin/odin";
             ODIN_ROOT = "${ctx.toolchain.odin}/share";

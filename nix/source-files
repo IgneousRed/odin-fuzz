@@ -1,6 +1,7 @@
 odin-fuzz
-tools/odin_fuzz.py
+tool/odin_fuzz.py
 src
+VERSION
 LICENSE
 GUIDE.md
 README.md

@@ -4,7 +4,7 @@ This document describes the current whole-application confirmed fuzzing implemen
 
 ## Discovery and interface inventory
 
-The Python orchestrator (`tools/odin_fuzz.py`) walks the project tree and invokes the Odin parser-based scanner (`src/`) in batches of up to 64 files.
+The Python orchestrator (`tool/odin_fuzz.py`) walks the project tree and invokes the Odin parser-based scanner (`src/`) in batches of up to 64 files.
 
 Discovery rules:
 
@@ -91,12 +91,12 @@ Each finding bundle retains `initial/` (the full captured non-hidden project sna
 | Location | Responsibility |
 | --- | --- |
 | `odin-fuzz` | Python command entry point. |
-| `tools/odin_fuzz.py` | Toolchain discovery, configuration validation, discovery orchestration, snapshotting, ASan builds, sandboxed single/multi-step execution, boundary drivers, confirmation, finding bundles, replay, and reports. |
+| `tool/odin_fuzz.py` | Toolchain discovery, configuration validation, discovery orchestration, snapshotting, ASan builds, sandboxed single/multi-step execution, boundary drivers, confirmation, finding bundles, replay, and reports. |
 | `src/main.odin` | Odin scanner entry point. |
 | `src/effects/effects.odin` | Scanner file reading and JSON output. |
 | `src/functions/functions.odin` | Pure Odin AST/token inspection and interface/literal extraction. |
 | `src/state/state.odin` | Scanner metadata types. |
-| `tests/test_odin_fuzz.py` | Behavior-level verification fixtures covering discovery, assertions, ASan UAF, bounds checks, unreachable internal counterexamples, multi-step stateful sequences, `ui_events`, `local_network`, `local_ipc`, deterministic seed/clock, sandbox enforcement, and tamper rejection. |
+| `test/test_odin_fuzz.py` | Behavior-level verification fixtures covering discovery, assertions, ASan UAF, bounds checks, unreachable internal counterexamples, multi-step stateful sequences, `ui_events`, `local_network`, `local_ipc`, deterministic seed/clock, sandbox enforcement, and tamper rejection. |
 
 ## Known limitations
 
