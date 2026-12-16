@@ -28,7 +28,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 FORMAT_VERSION = 3
 DEFAULT_BUDGET = 30.0
 DEFAULT_THREAD_COUNT = 2
@@ -637,17 +637,11 @@ def run(command, *, cwd, timeout, log, env=None, stdin=None, sandbox=None, fsize
             "stderr": stderr_path.read_text(errors="replace"), "log": str(log), "stderr_log": str(stderr_path)}
 
 
-def is_nix_store_path(path):
-    if not path:
-        return False
-    return str(Path(path).resolve()).startswith("/nix/store/")
-
-
 def llvm_tool_major(tool_path):
     if not tool_path:
         return None
     try:
-        out = subprocess.check_output([tool_path, "--version"], stderr=subprocess.STDOUT, text=True, timeout=10)
+        out = subprocess.check_output([tool_path, "--version"], stderr=subprocess.STDOUT, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     if "Apple clang" in out or "Apple LLVM" in out:
@@ -656,58 +650,248 @@ def llvm_tool_major(tool_path):
     return match.group(1) if match else None
 
 
-def require_packaged_runtime():
-    root_resolved = ROOT.resolve()
-    if os.environ.get("ODIN_FUZZ_PACKAGED") != "1" or not is_nix_store_path(root_resolved):
-        raise ToolError(
-            "direct unpackaged execution is disabled; "
-            "use the pinned Nix package (nix run . -- <args>) or a consumer Nix environment"
-        )
-    bundled = (root_resolved.parents[1] / "libexec" / "odin-fuzz-scan") if root_resolved.parent.name == "share" else None
-    if not bundled or not bundled.is_file() or not is_nix_store_path(bundled):
-        raise ToolError("packaged odin-fuzz is missing its immutable Nix scanner binary")
-    env_scanner = os.environ.get("ODIN_FUZZ_SCANNER")
-    if env_scanner and Path(env_scanner).resolve() != bundled.resolve():
-        raise ToolError("packaged odin-fuzz refuses ODIN_FUZZ_SCANNER substitution")
-    return bundled.resolve()
+def macos_sdk_root():
+    env_sdk = os.environ.get("SDKROOT")
+    if env_sdk and Path(env_sdk).is_dir():
+        return str(Path(env_sdk).resolve())
+    try:
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return str(Path(sdk).resolve()) if sdk and Path(sdk).is_dir() else None
+
+
+def _resolve_executable(value):
+    if not value:
+        return None
+    path = Path(value)
+    if path.is_file() and os.access(path, os.X_OK):
+        return str(path.resolve())
+    found = shutil.which(value)
+    return str(Path(found).resolve()) if found else None
+
+
+def _shared_odin_pool():
+    if os.environ.get("ODIN_DEV_POOL"):
+        return Path(os.environ["ODIN_DEV_POOL"]).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    return base / "dev-pool" / "odin"
+
+
+def _llvm_search_dirs(major):
+    explicit = os.environ.get("ODIN_FUZZ_LLVM_BIN")
+    if explicit:
+        directory = Path(explicit).expanduser()
+        if not directory.is_dir():
+            raise ToolError(f"ODIN_FUZZ_LLVM_BIN directory does not exist: {directory}")
+        return [directory.resolve()]
+    candidates = [Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+    candidates.extend([
+        Path(f"/opt/homebrew/opt/llvm@{major}/bin"),
+        Path("/opt/homebrew/opt/llvm/bin"),
+        Path(f"/usr/local/opt/llvm@{major}/bin"),
+        Path("/usr/local/opt/llvm/bin"),
+    ])
+    seen = set()
+    dirs = []
+    for directory in candidates:
+        try:
+            if not directory.is_dir():
+                continue
+            resolved = directory.resolve()
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            dirs.append(resolved)
+    return dirs
+
+
+def _lld_search_dirs(major, clang_dir):
+    explicit = os.environ.get("ODIN_FUZZ_LLD_BIN")
+    if explicit:
+        directory = Path(explicit).expanduser()
+        if not directory.is_dir():
+            raise ToolError(f"ODIN_FUZZ_LLD_BIN directory does not exist: {directory}")
+        return [directory.resolve()]
+    candidates = [
+        Path(f"/opt/homebrew/opt/lld@{major}/bin"),
+        Path("/opt/homebrew/opt/lld/bin"),
+        Path(f"/usr/local/opt/lld@{major}/bin"),
+        Path("/usr/local/opt/lld/bin"),
+        clang_dir,
+        *(Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry),
+    ]
+    seen = set()
+    dirs = []
+    for directory in candidates:
+        try:
+            if not directory.is_dir():
+                continue
+            resolved = directory.resolve()
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            dirs.append(resolved)
+    return dirs
+
+
+def _find_llvm_tool(names, major, search_dirs, *, require_major=True):
+    for directory in search_dirs:
+        for name in names:
+            candidate = directory / name
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+            if require_major and llvm_tool_major(str(candidate)) != major:
+                continue
+            return str(candidate.resolve())
+    return None
+
+
+def _lld_major(tool_path):
+    try:
+        out = subprocess.check_output([tool_path, "--version"], stderr=subprocess.STDOUT, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"LLD\s+(\d+)\.", out)
+    return match.group(1) if match else None
+
+
+def _find_lld(major, clang_dir):
+    for directory in _lld_search_dirs(major, clang_dir):
+        candidate = directory / "ld64.lld"
+        if candidate.is_file() and os.access(candidate, os.X_OK) and _lld_major(str(candidate)) == major:
+            return str(candidate.resolve())
+    return None
 
 
 def toolchain(odin_override=None):
-    require_packaged_runtime()
-    pinned_odin = os.environ.get("ODIN")
-    if not pinned_odin or not Path(pinned_odin).is_file() or not is_nix_store_path(pinned_odin):
-        raise ToolError("packaged odin-fuzz requires the pinned Nix Odin compiler; reinstall or run via Nix")
     if odin_override:
-        resolved_override = shutil.which(odin_override)
-        if not resolved_override or Path(resolved_override).resolve() != Path(pinned_odin).resolve():
-            raise ToolError("packaged odin-fuzz refuses compiler override; use the pinned Nix package toolchain")
-    odin = pinned_odin
-    report = subprocess.check_output([odin, "report"], text=True, timeout=15)
+        odin = _resolve_executable(odin_override)
+        if not odin:
+            raise ToolError(f"specified Odin compiler is not executable: {odin_override}")
+    elif os.environ.get("ODIN"):
+        odin = _resolve_executable(os.environ["ODIN"])
+        if not odin:
+            raise ToolError(f"ODIN compiler is not executable: {os.environ['ODIN']}")
+    else:
+        odin = _resolve_executable("odin")
+        if not odin:
+            pool_builds = _shared_odin_pool() / "builds"
+            if pool_builds.is_dir():
+                for entry in sorted(pool_builds.iterdir(), reverse=True):
+                    found = _resolve_executable(str(entry / "odin"))
+                    if found:
+                        odin = found
+                        break
+        if not odin:
+            raise ToolError(
+                "Odin compiler not found; run `./tool/dev` or pass `--odin` / `ODIN`"
+            )
+    report = subprocess.check_output([odin, "report"], text=True, timeout=30)
     match = re.search(r"Backend:\s+LLVM\s+(\d+)", report)
     if not match:
         raise ToolError("Odin report did not declare an LLVM backend major version")
     major = match.group(1)
+    search_dirs = _llvm_search_dirs(major)
     tools = {}
-    for name in ("llvm-symbolizer", "clang", "dsymutil", "nm"):
-        found = (shutil.which("nm") or shutil.which("llvm-nm")) if name == "nm" else shutil.which(name)
-        if not found or not is_nix_store_path(found):
-            raise ToolError(f"Nix-locked {name} is required on PATH; use the pinned Nix package")
-        if name != "nm" and llvm_tool_major(found) != major:
-            raise ToolError(f"Nix-locked {name} must match Odin LLVM major {major}")
-        tools[name] = str(Path(found).resolve())
-    return {
-        "odin": str(Path(odin).resolve()),
+    for name in ("llvm-symbolizer", "clang", "dsymutil"):
+        found = _find_llvm_tool((name,), major, search_dirs, require_major=True)
+        if not found:
+            raise ToolError(
+                f"matching non-Apple LLVM {major} {name} not found; install Homebrew `llvm` "
+                f"(or `llvm@{major}`), run `./tool/dev`, or set `ODIN_FUZZ_LLVM_BIN`"
+            )
+        tools[name] = found
+    clang_dir = Path(tools["clang"]).parent
+    nm_tool = _find_llvm_tool(("llvm-nm", "nm"), major, [clang_dir, *search_dirs], require_major=False)
+    if not nm_tool:
+        raise ToolError(f"llvm-nm or nm not found for LLVM {major}")
+    tools["nm"] = nm_tool
+    lld_tool = _find_lld(major, clang_dir)
+    sdk = macos_sdk_root()
+    if not sdk:
+        raise ToolError("macOS SDK not found; install Xcode Command Line Tools (`xcode-select --install`) or set `SDKROOT`")
+    result = {
+        "odin": odin,
         "odin_report": report,
+        "llvm_major": major,
         "symbolizer": tools["llvm-symbolizer"],
         "clang": tools["clang"],
         "dsymutil": tools["dsymutil"],
         "nm": tools["nm"],
+        "sdk": sdk,
     }
+    if lld_tool:
+        result["lld"] = lld_tool
+    return result
 
 
-def scanner(chain):
-    del chain
-    return require_packaged_runtime()
+def scanner_fingerprint(chain):
+    h = hashlib.sha256()
+    h.update(str(chain.get("odin", "")).encode("utf-8"))
+    h.update(b"\0")
+    h.update(str(chain.get("odin_report", "")).encode("utf-8"))
+    src_root = ROOT / "src"
+    for path in sorted(src_root.rglob("*.odin")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        h.update(b"\0")
+        h.update(str(path.relative_to(ROOT)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def scanner(chain, thread_count=DEFAULT_THREAD_COUNT):
+    if not is_strict_int(thread_count) or thread_count < 1:
+        raise ToolError("thread-count must be a positive integer")
+    env_scanner = os.environ.get("ODIN_FUZZ_SCANNER")
+    if env_scanner:
+        resolved = _resolve_executable(env_scanner)
+        if not resolved:
+            raise ToolError(f"ODIN_FUZZ_SCANNER is not an executable file: {env_scanner}")
+        return Path(resolved)
+    src_root = ROOT / "src"
+    if not src_root.is_dir():
+        raise ToolError(f"scanner source directory is missing: {src_root}")
+    key = scanner_fingerprint(chain)[:20]
+    cache_env = os.environ.get("ODIN_FUZZ_SCANNER_CACHE")
+    if cache_env:
+        cache_root = Path(cache_env).expanduser().resolve()
+        cache_dir = cache_root / key
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        default_root = ROOT / ".local" / "cache" / "scanner"
+        try:
+            cache_dir = default_root / key
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            cache_dir = Path(tempfile.gettempdir()) / f"odin-fuzz-scanner-{os.getuid()}" / key
+            cache_dir.mkdir(parents=True, exist_ok=True)
+    binary = cache_dir / "odin-fuzz-scan"
+    if binary.is_file() and os.access(binary, os.X_OK):
+        return binary.resolve()
+    tmp_out = cache_dir / f".odin-fuzz-scan-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    log_path = cache_dir / f"build-{os.getpid()}.log"
+    try:
+        res = run(
+            [chain["odin"], "build", str(src_root), "-debug", f"-thread-count:{thread_count}", f"-out:{tmp_out}"],
+            cwd=ROOT, timeout=BUILD_TIMEOUT, log=log_path, fsize_limit=None,
+        )
+        if res["returncode"] != 0 or not tmp_out.is_file():
+            raise ToolError(f"scanner build failed: {res['stderr'].strip() or res['stdout'].strip()}")
+        os.chmod(tmp_out, 0o755)
+        os.replace(tmp_out, binary)
+    finally:
+        for p in (tmp_out, log_path, log_path.with_suffix(".stderr")):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return binary.resolve()
 
 
 def validate_env_name(value, label):
@@ -908,8 +1092,8 @@ def interface_inventory(app):
     return [by_kind[k] for k in sorted(by_kind)]
 
 
-def discover(project, chain, work, settings):
-    binary = scanner(chain)
+def discover(project, chain, work, settings, thread_count=DEFAULT_THREAD_COUNT):
+    binary = scanner(chain, thread_count=thread_count)
     excluded_set = set(settings["exclude"])
     paths, excluded = [], []
     for directory, subdirectories, files in os.walk(project, followlinks=False):
@@ -1252,6 +1436,23 @@ def symbolize_pcs(binary, symbolizer, pcs, build_root):
     return resolved
 
 
+def _build_env(chain):
+    env = dict(os.environ)
+    prepend = []
+    if chain.get("lld"):
+        prepend.append(str(Path(chain["lld"]).parent))
+    if chain.get("clang"):
+        prepend.append(str(Path(chain["clang"]).parent))
+    if chain.get("odin"):
+        prepend.append(str(Path(chain["odin"]).parent))
+    if prepend:
+        current = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join([*prepend, *([current] if current else [])])
+    if chain.get("sdk"):
+        env["SDKROOT"] = chain["sdk"]
+    return env
+
+
 def build_application(app, initial, chain, settings, directory, thread_count=DEFAULT_THREAD_COUNT):
     if not is_strict_int(thread_count) or thread_count < 1:
         raise ToolError("thread-count must be a positive integer")
@@ -1260,6 +1461,7 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
     binary = runtime / "app"
     flags = [f"-collection:{name}={initial / path}" for name, path in settings["collections"].items()]
     coverage_mode = "none"
+    build_env = _build_env(chain)
 
     if chain.get("clang"):
         ir_dir = directory / "ir"
@@ -1268,15 +1470,16 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
             [chain["odin"], "build", initial / app["path"], "-debug", "-sanitize:address",
              "-build-mode:llvm-ir", "-use-single-module", f"-thread-count:{thread_count}",
              f"-out:{ir_dir}", *flags, *settings["odin_flags"]],
-            cwd=initial, timeout=BUILD_TIMEOUT, log=directory / "coverage-ir.log", fsize_limit=None,
+            cwd=initial, timeout=BUILD_TIMEOUT, log=directory / "coverage-ir.log", env=build_env, fsize_limit=None,
         )
         ll_files = sorted(ir_dir.glob("*.ll")) if ir_res["returncode"] == 0 else []
         if ll_files:
             shim_c = ir_dir / "cov_shim.c"
             shim_c.write_text(COVERAGE_SHIM_C, encoding="utf-8")
             shim_o = ir_dir / "cov_shim.o"
-            shim_res = run([chain["clang"], "-c", "-O2", str(shim_c), "-o", str(shim_o)],
-                           cwd=ir_dir, timeout=BUILD_TIMEOUT, log=directory / "coverage-shim.log", fsize_limit=None)
+            sdk_flags = ["-isysroot", chain["sdk"]] if chain.get("sdk") else []
+            shim_res = run([chain["clang"], *sdk_flags, "-c", "-O2", str(shim_c), "-o", str(shim_o)],
+                           cwd=ir_dir, timeout=BUILD_TIMEOUT, log=directory / "coverage-shim.log", env=build_env, fsize_limit=None)
             objs = []
             obj_ok = shim_res["returncode"] == 0
             for idx, ll in enumerate(ll_files):
@@ -1287,7 +1490,7 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
                 o_res = run(
                     [chain["clang"], "-c", "-x", "ir", str(ll),
                      "-fsanitize-coverage=edge,trace-pc-guard,trace-cmp", "-Wno-override-module", "-o", str(obj)],
-                    cwd=ir_dir, timeout=BUILD_TIMEOUT, log=directory / f"coverage-obj-{idx}.log", fsize_limit=None,
+                    cwd=ir_dir, timeout=BUILD_TIMEOUT, log=directory / f"coverage-obj-{idx}.log", env=build_env, fsize_limit=None,
                 )
                 if o_res["returncode"] != 0:
                     obj_ok = False
@@ -1295,14 +1498,14 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
                     objs.append(str(obj))
             if obj_ok:
                 link_res = run(
-                    [chain["clang"], *objs, str(shim_o), "-fsanitize=address", *settings["linker_flags"], "-o", str(binary)],
-                    cwd=initial, timeout=BUILD_TIMEOUT, log=directory / "coverage-link.log", fsize_limit=None,
+                    [chain["clang"], *sdk_flags, *objs, str(shim_o), "-fsanitize=address", *settings["linker_flags"], "-o", str(binary)],
+                    cwd=initial, timeout=BUILD_TIMEOUT, log=directory / "coverage-link.log", env=build_env, fsize_limit=None,
                 )
                 if link_res["returncode"] == 0 and binary.is_file():
                     dsymutil = chain.get("dsymutil") or shutil.which("dsymutil")
                     if dsymutil:
                         run([dsymutil, str(binary)], cwd=initial, timeout=BUILD_TIMEOUT,
-                            log=directory / "coverage-dsym.log", fsize_limit=None)
+                            log=directory / "coverage-dsym.log", env=build_env, fsize_limit=None)
                     coverage_mode = "llvm_sancov"
         safe_rmtree(ir_dir)
 
@@ -1312,7 +1515,7 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
             fallback_flags.append("-extra-linker-flags:" + shlex.join(settings["linker_flags"]))
         result = run([chain["odin"], "build", initial / app["path"], "-debug", "-sanitize:address", f"-thread-count:{thread_count}",
                       f"-out:{binary}", *fallback_flags, *settings["odin_flags"]], cwd=initial,
-                     timeout=BUILD_TIMEOUT, log=directory / "build.log", fsize_limit=None)
+                     timeout=BUILD_TIMEOUT, log=directory / "build.log", env=build_env, fsize_limit=None)
         if result["returncode"]:
             raise ToolError(f"application build failed; see {result['stderr_log']}")
 
@@ -1329,19 +1532,22 @@ def seatbelt_quote(path):
     return json.dumps(text, ensure_ascii=False)
 
 
-def sandbox_profile(workspace, *, runtime_dir=None, tcp_port=None, unix_socket_dir=None):
+def sandbox_profile(workspace, *, runtime_dir=None, extra_read_paths=(), tcp_port=None, unix_socket_dir=None):
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
         raise ToolError("application execution requires macOS sandbox-exec")
     # Deny external network, external writes, and reading file data outside the
-    # disposable workspace, read-only runtime dir, and system runtime directories.
+    # disposable workspace, read-only runtime dir, LLVM runtime libs, and system runtime directories.
     # file-read-metadata stays permitted so dyld and getcwd/realpath can resolve ancestor paths.
     trusted = [
-        "/System", "/usr", "/bin", "/sbin", "/Library", "/opt/homebrew", "/nix/store",
+        "/System", "/usr", "/bin", "/sbin", "/Library", "/opt/homebrew", "/usr/local",
         "/dev", "/private/var/db", "/private/var/run", "/private/etc",
     ]
     read_paths = [workspace, *trusted]
     if runtime_dir is not None:
         read_paths.append(runtime_dir)
+    for extra in extra_read_paths:
+        if extra is not None and extra not in read_paths:
+            read_paths.append(extra)
     read_rules = [f"(subpath {seatbelt_quote(path)})" for path in read_paths]
     read_rules.append('(literal "/")')
     write_rules = [f"(subpath {seatbelt_quote(workspace)})", '(literal "/dev/null")']
@@ -1766,7 +1972,17 @@ def execute_case(initial, case, scratch, environment, timeout, app_config=None, 
                         arg = arg.replace(placeholder, replacement)
                 argv.append(arg)
 
-            profile = sandbox_profile(workspace, runtime_dir=runtime_dir, tcp_port=tcp_port, unix_socket_dir=sock_dir)
+            extra_read_paths = []
+            sym = env.get("ASAN_SYMBOLIZER_PATH")
+            if sym:
+                sym_path = Path(sym).resolve()
+                llvm_root = sym_path.parents[1] if sym_path.parent.name == "bin" else sym_path.parent
+                if llvm_root.is_dir():
+                    extra_read_paths.append(llvm_root)
+            profile = sandbox_profile(
+                workspace, runtime_dir=runtime_dir, extra_read_paths=extra_read_paths,
+                tcp_port=tcp_port, unix_socket_dir=sock_dir,
+            )
             result = run([app_binary, *argv], cwd=workspace,
                          timeout=timeout, log=scratch / f"step-{idx}.stdout", env=env, stdin=stdin_path,
                          sandbox=profile)
@@ -3215,12 +3431,12 @@ def arguments(argv):
             p.add_argument("project", type=Path)
             p.add_argument("--work-dir", type=Path)
             p.add_argument("--exclude", action="append", default=[], help="project-relative path to exclude from discovery and snapshot")
+            p.add_argument("--thread-count", type=int, default=DEFAULT_THREAD_COUNT, help="Odin compiler thread count for scanner and target builds (positive integer)")
         if name == "explore":
             p.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help="exploration seconds excluding builds and final confirmation")
             p.add_argument("--seed", type=int, default=1)
             p.add_argument("--max-cases", type=int, default=0, help="per application; 0 uses the time budget")
             p.add_argument("--timeout", type=float, default=CASE_TIMEOUT, help="seconds per process")
-            p.add_argument("--thread-count", type=int, default=DEFAULT_THREAD_COUNT, help="Odin compiler thread count for target builds (positive integer)")
             p.add_argument("--corpus-dir", type=Path, help="persistent directory to load and save coverage-winning corpus cases")
     p = sub.add_parser("reproduce")
     p.add_argument("finding_directory", type=Path)
@@ -3232,7 +3448,6 @@ def main(argv=None):
         args = arguments(argv)
         if sys.platform != "darwin":
             raise ToolError("odin-fuzz supports macOS only")
-        require_packaged_runtime()
         if args.command == "reproduce":
             return reproduce(args.finding_directory.resolve())
         chain = toolchain(args.odin)
@@ -3242,9 +3457,10 @@ def main(argv=None):
         project = args.project.resolve()
         if not project.is_dir():
             raise ToolError(f"project directory does not exist: {project}")
+        if args.thread_count < 1:
+            raise ToolError("thread-count must be positive")
         if args.command == "explore" and (not math.isfinite(args.budget) or args.budget <= 0 or
-                not math.isfinite(args.timeout) or args.timeout <= 0 or args.max_cases < 0 or args.seed < 0 or
-                args.thread_count < 1):
+                not math.isfinite(args.timeout) or args.timeout <= 0 or args.max_cases < 0 or args.seed < 0):
             raise ToolError("budget and timeout must be finite and positive; max-cases and seed must be nonnegative; thread-count must be positive")
         work = (args.work_dir or project / ".work" / "odin-fuzz").resolve()
         corpus_dir = args.corpus_dir.resolve() if (args.command == "explore" and args.corpus_dir) else None
@@ -3264,7 +3480,7 @@ def main(argv=None):
         settings["exclude"] = list(dict.fromkeys(excludes))
         run_dir = work / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
         run_dir.mkdir(parents=True)
-        discovery = discover(project, chain, run_dir, settings)
+        discovery = discover(project, chain, run_dir, settings, thread_count=args.thread_count)
         write_json(run_dir / "discovery.json", discovery)
         if args.command == "scan":
             print(json.dumps(discovery, indent=2))

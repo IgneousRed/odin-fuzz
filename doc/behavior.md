@@ -59,13 +59,13 @@ Generation and feedback behavior:
 
 ## Sandbox isolation
 
-All target executions and replays run with a sanitized base environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin`, `LC_ALL=C`, `TZ=UTC`, workspace-local `HOME` and `TMPDIR`, and sanitizer options—never inheriting the host user's `os.environ`) under macOS `/usr/bin/sandbox-exec` (with UTF-8 Seatbelt path quoting supporting non-ASCII workspace paths).
+All target executions and replays run with a sanitized base environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LC_ALL=C`, `TZ=UTC`, workspace-local `HOME` and `TMPDIR`, and sanitizer options—never inheriting the host user's `os.environ`) under macOS `/usr/bin/sandbox-exec` (with UTF-8 Seatbelt path quoting supporting non-ASCII workspace paths).
 
 The Seatbelt profile starts from `(allow default)` and applies explicit denials:
 
 - Denies all network access by default (`(deny network*)`).
 - Denies signals targeting processes outside the sandbox (`(deny signal)` with `(allow signal (target same-sandbox))`).
-- Denies reading file data (`file-read-data`) and extended attributes (`file-read-xattr`) outside the disposable workspace, read-only `initial/.odin-fuzz-runtime`, `/`, and system/Nix/Homebrew runtime directories (`/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/opt/homebrew`, `/nix/store`, `/dev`, `/private/var/db`, `/private/var/run`, `/private/etc`). Directory listing (`readdir`) outside those paths is blocked by `file-read-data`, while `file-read-metadata` remains permitted so `dyld` and `getcwd`/`realpath` can resolve ancestor paths.
+- Denies reading file data (`file-read-data`) and extended attributes (`file-read-xattr`) outside the disposable workspace, read-only `initial/.odin-fuzz-runtime`, the active LLVM runtime directory (when outside system/Homebrew prefixes), `/`, and system/Homebrew runtime directories (`/System`, `/usr`, `/bin`, `/sbin`, `/Library`, `/opt/homebrew`, `/usr/local`, `/dev`, `/private/var/db`, `/private/var/run`, `/private/etc`). Directory listing (`readdir`) outside those paths is blocked by `file-read-data`, while `file-read-metadata` remains permitted so `dyld` and `getcwd`/`realpath` can resolve ancestor paths.
 - Denies all writes (`file-write*`) outside the disposable workspace and `/dev/null`.
 - When `local_network` is configured, allows only `localhost:<ephemeral_port>` loopback traffic (the host fixture binds/connects on `127.0.0.1`). When `local_ipc` is configured, allows reads, writes, and Unix sockets under the disposable socket directory; in `role: "client"`, the host connector checks `lstat`/`S_ISSOCK` on the socket path before `connect` (noting macOS `connect(2)` has no `O_NOFOLLOW`, leaving a narrow kernel TOCTOU window for a racing hostile target). External network hosts remain denied.
 - Because the profile uses `(allow default)`, operations not explicitly denied—including `file-read-metadata`, Mach/XPC service lookups, POSIX/SysV IPC, IOKit, `sysctl`, and reading files under the allowed system/Homebrew runtime directories—remain accessible. The sandbox is practical local containment, not a hostile-malware VM.

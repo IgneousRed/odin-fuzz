@@ -1,183 +1,202 @@
-#!/bin/sh
-# Canonical project bootstrap. Only Nix and standard Unix tools are prerequisites.
-set -eu
+#!/usr/bin/env python3
+"""Run development commands with the verified shared Odin compiler + Homebrew LLVM/LLD."""
 
-fail() {
-    printf '%s\n' "dev: $*" >&2
-    exit 2
-}
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
 
-profile=dev
-if [ "${1:-}" = --profile ]; then
-    [ "$#" -ge 2 ] || fail '--profile needs a profile name'
-    profile=$2
-    case "$profile" in
-        ''|*[!a-z0-9-]*|-*|*-) fail 'invalid environment profile name' ;;
-    esac
-    shift 2
-fi
-evaluation=
-if [ "${1:-}" = --eval ]; then
-    shift
-    [ "$#" -gt 0 ] && [ -n "$1" ] || fail '--eval requires an attribute'
-    evaluation=$1
-    shift
-fi
-project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+ROOT = Path(__file__).resolve().parents[1]
+LOCK_PATH = ROOT / "toolchain.lock.json"
+ODIN_PATH_SCRIPT = ROOT / "tool" / "odin-path"
 
-nix=$(command -v nix || true)
-if [ -z "$nix" ] && [ -x /nix/var/nix/profiles/default/bin/nix ]; then
-    nix=/nix/var/nix/profiles/default/bin/nix
-fi
-[ -n "$nix" ] || fail 'Nix is required. Install Nix once, then rerun this command; see the project setup guide.'
-case "$nix" in
-    /*) ;;
-    *) nix="$(pwd -P)/$nix" ;;
-esac
-work="$project/.work/nix"
-mkdir -p "$work"
-# Recover abandoned staging trees from killed runs without touching active runs.
-for stale in "$work"/stage.*; do
-    [ -d "$stale" ] || continue
-    [ -f "$stale/pid" ] || continue
-    IFS= read -r stale_pid < "$stale/pid" 2>/dev/null || continue
-    case "$stale_pid" in
-        ''|*[!0-9]*) continue ;;
-    esac
-    if kill -0 "$stale_pid" 2>/dev/null; then
-        continue
-    fi
-    if [ -f "$stale/command-handoff" ]; then
-        # A killed launcher may leave its command running with this private root.
-        # Missing/incomplete handoff metadata is uncertain, not proof of exit.
-        [ -f "$stale/command-pid" ] || continue
-        IFS= read -r command_pid < "$stale/command-pid" 2>/dev/null || continue
-        case "$command_pid" in
-            ''|*[!0-9]*) continue ;;
-        esac
-        if kill -0 "$command_pid" 2>/dev/null; then
+
+def fail(message):
+    print(f"dev: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def is_nix_path(path):
+    try:
+        return str(Path(path).resolve()).startswith("/nix/")
+    except OSError:
+        return False
+
+
+def llvm_major(tool_path):
+    try:
+        out = subprocess.check_output([str(tool_path), "--version"], stderr=subprocess.STDOUT, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if "Apple clang" in out or "Apple LLVM" in out:
+        return None
+    match = re.search(r"(?:clang|LLVM)\s+version\s+(\d+)\.", out)
+    return match.group(1) if match else None
+
+
+def lld_major(tool_path):
+    try:
+        out = subprocess.check_output([str(tool_path), "--version"], stderr=subprocess.STDOUT, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"LLD\s+(\d+)\.", out)
+    return match.group(1) if match else None
+
+
+def find_sdk():
+    env_sdk = os.environ.get("SDKROOT")
+    if env_sdk and Path(env_sdk).is_dir():
+        return str(Path(env_sdk).resolve())
+    try:
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return str(Path(sdk).resolve()) if sdk and Path(sdk).is_dir() else None
+
+
+def find_matching_llvm_bin(major):
+    candidates = []
+    if os.environ.get("ODIN_FUZZ_LLVM_BIN"):
+        candidates.append(Path(os.environ["ODIN_FUZZ_LLVM_BIN"]).expanduser())
+    else:
+        candidates.extend([
+            Path(f"/opt/homebrew/opt/llvm@{major}/bin"),
+            Path("/opt/homebrew/opt/llvm/bin"),
+            Path(f"/usr/local/opt/llvm@{major}/bin"),
+            Path("/usr/local/opt/llvm/bin"),
+            *(Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry),
+        ])
+    seen = set()
+    for directory in candidates:
+        try:
+            if not directory.is_dir():
+                continue
+            resolved = directory.resolve()
+        except OSError:
             continue
-        fi
-    elif [ -e "$stale/environment" ] || [ -L "$stale/environment" ]; then
-        # Older realized stages have no command-lifetime record; retain them.
-        continue
-    fi
-    rm -rf "$stale"
-done
-staging=$(mktemp -d "$work/stage.XXXXXX")
-printf '%s\n' "$$" > "$staging/pid"
-source="$staging/source"
-mkdir "$source"
-child=
-cleanup() {
-    if [ -n "$child" ]; then
-        kill -TERM "$child" 2>/dev/null || true
-        wait "$child" 2>/dev/null || true
-    fi
-    rm -rf "$staging"
-}
-forward_signal() {
-    trap '' HUP INT TERM
-    if [ -n "$child" ]; then
-        kill -s "$1" "$child" 2>/dev/null || true
-        wait "$child" 2>/dev/null || true
-        child=
-    fi
-    exit "$2"
-}
-trap cleanup 0
-trap 'forward_signal HUP 129' HUP
-trap 'forward_signal INT 130' INT
-trap 'forward_signal TERM 143' TERM
+        if resolved in seen or is_nix_path(resolved):
+            continue
+        seen.add(resolved)
+        if all((resolved / tool).is_file() and llvm_major(resolved / tool) == major
+               for tool in ("clang", "llvm-symbolizer", "dsymutil")):
+            if (resolved / "llvm-nm").is_file() or (resolved / "nm").is_file():
+                return resolved
+    return None
 
-stage() {
-    relative=$1
-    case "/$relative/" in
-        *//*|*/../*|*/./*|*/.git/*|*/.work/*|*/.private/*|*/.local/*|*/.vendor/*|*/.tmp/*|*/.deps/*|*/.venv/*|*/node_modules/*|*/results/*)
-            fail "invalid source input: $relative" ;;
-    esac
-    # find sees the listed entry and descendants, not symlinked ancestors.
-    input_path=$project
-    remaining=$relative
-    while :; do
-        input_path="$input_path/${remaining%%/*}"
-        [ ! -L "$input_path" ] || fail "source input contains symlinks: $relative"
-        case "$remaining" in
-            */*) remaining=${remaining#*/} ;;
-            *) break ;;
-        esac
-    done
-    [ -e "$project/$relative" ] || fail "missing source input: $relative"
-    # Escaping symlinks, private material and generated trees stay out of the flake snapshot.
-    invalid=$(find "$project/$relative" \( -type l -o -name .git -o -name .work -o -name .private -o -name .local -o -name .vendor -o -name .tmp -o -name .deps -o -name .venv -o -name node_modules -o -name results \) -print)
-    [ -z "$invalid" ] || fail "source input contains symlinks, private material or generated data: $relative"
-    case "$relative" in
-        */*) mkdir -p "$source/${relative%/*}" ;;
-    esac
-    if [ -d "$project/$relative" ]; then
-        mkdir -p "$source/$relative"
-        cp -R "$project/$relative/." "$source/$relative/"
-    else
-        cp "$project/$relative" "$source/$relative"
-    fi
-}
 
-[ -f "$project/flake.nix" ] || fail 'missing flake.nix'
-[ -f "$project/flake.lock" ] || fail 'missing flake.lock; use the reviewed project lock'
-[ -d "$project/nix" ] || fail 'missing nix/ definitions'
-[ -f "$project/nix/source-files" ] || fail 'missing nix/source-files allowlist'
-stage flake.nix
-stage flake.lock
-stage nix
-while IFS= read -r relative || [ -n "$relative" ]; do
-    case "$relative" in
-        ''|\#*) continue ;;
-        flake.nix|flake.lock|nix|nix/*) fail "input is already staged automatically: $relative" ;;
-    esac
-    stage "$relative"
-done < "$project/nix/source-files"
+def find_matching_lld_bin(major, llvm_bin):
+    candidates = []
+    if os.environ.get("ODIN_FUZZ_LLD_BIN"):
+        candidates.append(Path(os.environ["ODIN_FUZZ_LLD_BIN"]).expanduser())
+    else:
+        candidates.extend([
+            Path(f"/opt/homebrew/opt/lld@{major}/bin"),
+            Path("/opt/homebrew/opt/lld/bin"),
+            Path(f"/usr/local/opt/lld@{major}/bin"),
+            Path("/usr/local/opt/lld/bin"),
+            llvm_bin,
+            *(Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry),
+        ])
+    seen = set()
+    for directory in candidates:
+        try:
+            if not directory.is_dir():
+                continue
+            resolved = directory.resolve()
+        except OSError:
+            continue
+        if resolved in seen or is_nix_path(resolved):
+            continue
+        seen.add(resolved)
+        if (resolved / "ld64.lld").is_file() and lld_major(resolved / "ld64.lld") == major:
+            return resolved
+    return None
 
-if [ -n "$evaluation" ]; then
-    (cd "$source" && "$nix" --extra-experimental-features 'nix-command flakes' \
-        eval --no-update-lock-file "path:.#$evaluation" "$@")
-    exit 0
-fi
 
-# Use a relative flake reference so spaces and URI characters in the original
-# project path are not interpreted as part of a command-line flake URL.
-(cd "$source" && "$nix" --extra-experimental-features 'nix-command flakes' \
-    build --no-update-lock-file --out-link "$staging/environment" "path:.#$profile-environment")
-environment=$(CDPATH= cd -- "$staging/environment" && pwd -P)
-case "$environment" in
-    /*) ;;
-    *) fail 'PROJECT_NIX_ENVIRONMENT must be an absolute realized environment path' ;;
-esac
-[ -x "$environment/bin/python3" ] || fail 'the realized environment must provide bin/python3'
-[ -f "$environment/share/project-environment.json" ] || fail 'the realized environment is missing share/project-environment.json'
-# Editable Python startup hooks run before the executor can replace stale markers.
-export PROJECT_ROOT="$project" PROJECT_NIX_ENVIRONMENT="$environment"
-# Publish the last-selected root only after this invocation owns its own root.
-# Nix refuses a dangling link. This generated entry is owned by this launcher;
-# removing the link never removes a closure or another invocation's private root.
-view="$work/environment"
-[ "$profile" = dev ] || view="$work/$profile-environment"
-if [ -L "$view" ] && [ ! -e "$view" ]; then
-    rm -- "$view"
-fi
-"$nix" --extra-experimental-features 'nix-command flakes' build \
-    --no-update-lock-file --out-link "$view" "$environment"
-rm -rf "$source"
-# A lightweight parent holds this invocation's root until its child has exited.
-# Preserve stdin explicitly: POSIX asynchronous commands otherwise read /dev/null.
-exec 3<&0
-: > "$staging/command-handoff"
-"$environment/bin/python3" -I "$project/tool/environment-exec.py" \
-    "$project" "$environment" "$nix" "$@" <&3 3<&- &
-child=$!
-printf '%s\n' "$child" > "$staging/command-pid"
-exec 3<&-
-set +e
-wait "$child"
-status=$?
-child=
-exit "$status"
+def resolve_odin(*, offline=False):
+    if os.environ.get("ODIN"):
+        candidate = Path(os.environ["ODIN"]).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK) and not is_nix_path(candidate):
+            return candidate.resolve()
+        fail(f"ODIN is not a valid non-Nix executable: {candidate}")
+    if not ODIN_PATH_SCRIPT.is_file():
+        fail(f"missing {ODIN_PATH_SCRIPT}")
+    cmd = [str(ODIN_PATH_SCRIPT)]
+    if offline:
+        cmd.append("--offline")
+    try:
+        out = subprocess.check_output(cmd, text=True, timeout=600).strip()
+    except subprocess.CalledProcessError as error:
+        fail(f"odin-path failed with exit code {error.returncode}")
+    odin = Path(out).resolve()
+    if not odin.is_file() or not os.access(odin, os.X_OK):
+        fail(f"odin-path returned non-executable path: {out}")
+    return odin
+
+
+def main(argv):
+    setup_only = False
+    offline = False
+    args = list(argv)
+    while args and args[0] in ("--setup", "--offline"):
+        flag = args.pop(0)
+        if flag == "--setup":
+            setup_only = True
+        elif flag == "--offline":
+            offline = True
+    if args and args[0] == "--":
+        args.pop(0)
+    if not LOCK_PATH.is_file():
+        fail(f"missing {LOCK_PATH}")
+    lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
+    expected_major = lock["odin"]["llvm_major"]
+    odin_bin = resolve_odin(offline=offline)
+    report = subprocess.check_output([str(odin_bin), "report"], text=True, timeout=30)
+    match = re.search(r"Backend:\s+LLVM\s+(\d+)", report)
+    if not match:
+        fail("Odin report did not declare an LLVM backend major version")
+    major = match.group(1)
+    if major != expected_major:
+        fail(f"Odin LLVM backend {major} does not match expected major {expected_major}")
+    llvm_bin = find_matching_llvm_bin(major)
+    if not llvm_bin:
+        fail(f"matching Homebrew LLVM {major} not found; install `brew install llvm lld` or set ODIN_FUZZ_LLVM_BIN")
+    lld_bin = find_matching_lld_bin(major, llvm_bin)
+    sdk = find_sdk()
+    if not sdk:
+        fail("macOS SDK not found; install Xcode Command Line Tools (`xcode-select --install`) or set SDKROOT")
+    info = {
+        "odin": str(odin_bin),
+        "odin_root": str(odin_bin.parent),
+        "llvm_bin": str(llvm_bin),
+        "lld_bin": str(lld_bin) if lld_bin else None,
+        "llvm_major": major,
+        "sdk": sdk,
+    }
+    if setup_only:
+        print(json.dumps(info, indent=2))
+        return 0
+    env = dict(os.environ)
+    path_parts = [str(odin_bin.parent)]
+    if lld_bin:
+        path_parts.append(str(lld_bin))
+    path_parts.extend([str(llvm_bin), str(ROOT / "tool")])
+    if env.get("PATH"):
+        path_parts.append(env["PATH"])
+    env["PATH"] = os.pathsep.join(path_parts)
+    env["ODIN"] = str(odin_bin)
+    env["ODIN_ROOT"] = str(odin_bin.parent)
+    env["ODIN_FUZZ_LLVM_BIN"] = str(llvm_bin)
+    if lld_bin:
+        env["ODIN_FUZZ_LLD_BIN"] = str(lld_bin)
+    env["SDKROOT"] = sdk
+    if not args:
+        shell = env.get("SHELL") or "/bin/zsh"
+        os.execvpe(shell, [shell], env)
+    os.execvpe(args[0], args, env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

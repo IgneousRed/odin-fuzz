@@ -456,6 +456,6 @@ parse_error :: proc(pos: tokenizer.Pos, message: string, args: ..any) {
 unquote_literal :: proc(raw: string) -> (string, bool) {
 	if len(raw) < 2 {return "", false}
 	if (raw[0] != '`' && raw[0] != '"') || raw[len(raw)-1] != raw[0] {return "", false}
-	value, _, ok := strconv.unquote_string(raw)
-	return value, ok
+	value, _, err := strconv.unquote_string(raw)
+	return value, err == nil
 }

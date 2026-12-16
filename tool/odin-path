@@ -1,0 +1,124 @@
+#!/usr/bin/python3 -ISB
+# Copyright (c) 2026 IgneousRed. MIT license.
+"""Print the verified Apple Silicon Odin executable. Setup is local to this user."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+REV = '709b1cf510c95f4890976aae2f57e06e2efde230'
+SOURCE = 'c8a856c67d07dbc7990b965fa6cf39b9843a3af1883db466da9dfeffd2ae562f'
+TREE = '2f99c6d1eb72cd6912f83da2dafde25654ab204cb032945b5c00a15b8eb69186'
+POOL = Path.home() / '.local/share/dev-pool/odin'
+ARCHIVE = POOL / 'archives' / SOURCE / f'Odin-{REV}.tar.gz'
+ROOT = POOL / 'dev-2026-12-709b1cf-llvm-23.1.7-macos-arm64' / 'toolchain'
+CLT = '/Library/Developer/CommandLineTools'
+LLVM = '/opt/homebrew/opt/llvm/bin/llvm-config'
+LLD = '/opt/homebrew/opt/lld/bin/ld64.lld'
+
+
+def digest(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f'expected regular file: {path}')
+    return hashlib.sha256(path.read_bytes()).digest()
+
+
+def verify(root):
+    # Check the libraries as well as the compiler. Never trust cache metadata.
+    files = []
+
+    def visit(folder):
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            raise ValueError(f'expected directory: {folder}')
+        for path in folder.iterdir():
+            if stat.S_ISDIR(path.lstat().st_mode):
+                visit(path)
+            else:
+                files.append(path.relative_to(root).as_posix())
+
+    visit(root)
+    tree = hashlib.sha256()
+    for name in sorted(files):
+        tree.update(name.encode() + b'\0' + digest(root / name))
+    if tree.hexdigest() != TREE or not os.access(root / 'odin', os.X_OK):
+        raise ValueError(f'unexpected Odin compiler or libraries: {root}')
+
+
+def source(offline):
+    if not os.path.lexists(ARCHIVE):
+        if offline:
+            raise ValueError(f'missing {ARCHIVE}; run setup once online')
+        ARCHIVE.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ARCHIVE.parent) as tmp:
+            part = Path(tmp) / 'download'
+            subprocess.run(['/usr/bin/curl', '-qfsSL', '--proto', '=https',
+                            '--max-filesize', '180000000', '--max-time', '300',
+                            f'https://codeload.github.com/odin-lang/Odin/tar.gz/{REV}',
+                            '-o', part], check=True)
+            if digest(part).hex() != SOURCE:
+                raise ValueError('unexpected Odin source download')
+            try:
+                os.link(part, ARCHIVE)
+            except FileExistsError:
+                pass
+    if digest(ARCHIVE).hex() != SOURCE:
+        raise ValueError(f'invalid Odin archive: {ARCHIVE}')
+
+
+def build(env):
+    ROOT.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT.parent) as tmp:
+        work = Path(tmp)
+        output = work / 'toolchain'
+        output.mkdir()
+        files = ['base', 'core', 'shared', 'vendor', 'LICENSE']
+        subprocess.run(['/usr/bin/tar', '-xzf', ARCHIVE, '--strip-components=1',
+                        *(f'Odin-{REV}/{name}' for name in files + ['src', 'build_odin.sh'])],
+                       cwd=work, env=env, check=True)
+        # The source archive lacks .git. Supply the revision and month the
+        # upstream script would derive from Git, not the machine's date.
+        script = (work / 'build_odin.sh').read_text()
+        script = script.replace('GIT_DATE=$(date +"%Y-%m")', 'GIT_DATE=2026-12')
+        subprocess.run(['/bin/sh', '-s', 'release'], cwd=work, env=env, input=script,
+                       text=True, stdout=sys.stderr, check=True)
+        for name in files + ['odin']:
+            (work / name).rename(output / name)
+        verify(output)
+        try:
+            output.rename(ROOT)
+        except OSError:
+            if not ROOT.is_dir():
+                raise
+            verify(ROOT)  # A simultaneous setup may have finished first.
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--offline', action='store_true')
+    args = parser.parse_args()
+    env = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(Path.home()),
+               DEVELOPER_DIR=CLT, SDKROOT=CLT + '/SDKs/MacOSX27.2.sdk',
+               CXX='/usr/bin/clang++', CPPFLAGS='-DGIT_SHA="709b1cf"', LLVM_CONFIG=LLVM)
+    if os.uname().machine != 'arm64' or not Path(env['SDKROOT']).is_dir():
+        raise ValueError('requires Apple Silicon and Apple Command Line Tools with SDK 27.2')
+    for exe, version in [(LLVM, '23.1.7'), (LLD, 'Homebrew LLD 23.1.7')]:
+        if not os.access(exe, os.X_OK) or subprocess.check_output(
+                [exe, '--version'], env=env, text=True).strip() != version:
+            raise ValueError(f'requires {version} at {exe}; check brew install llvm lld')
+    source(args.offline)
+    if os.path.lexists(ROOT):
+        verify(ROOT)
+    else:
+        build(env)
+    print(ROOT / 'odin')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'odin-path: {error}')

@@ -1426,118 +1426,102 @@ main :: proc() {
             self.assertEqual(app_sum["ordinary_or_unclassified_exits"], 0)
             self.assertEqual(app_sum["workspace_errors"], 0)
 
-    def test_nix_toolchain_sandbox_and_scanner_resolution(self):
+    def test_standalone_toolchain_sandbox_and_scanner_resolution(self):
         from unittest import mock
         sys.path.insert(0, str(ROOT / "tool"))
         import odin_fuzz
 
-        # 1. Clean-shell direct checkout invocation fails closed with exit 2 (no overrides, no local scanner build).
-        clean_res = subprocess.run(
-            [sys.executable, str(ROOT / "odin-fuzz"), "doctor"],
-            env={"PATH": "/usr/bin:/bin"},
-            capture_output=True,
-            text=True,
-            timeout=10,
+        # 1. Offline toolchain lock pin check succeeds without network.
+        lock_check = subprocess.run(
+            [sys.executable, str(ROOT / "tool" / "check-deps"), "--offline"],
+            capture_output=True, text=True, timeout=15,
         )
-        self.assertEqual(clean_res.returncode, 2, clean_res.stdout + clean_res.stderr)
-        self.assertIn("direct unpackaged execution is disabled", clean_res.stderr)
-        with mock.patch.dict(os.environ, {"ODIN_FUZZ_PACKAGED": ""}, clear=False):
-            self.assertEqual(odin_fuzz.main(["doctor"]), 2)
-            with self.assertRaises(odin_fuzz.ToolError):
-                odin_fuzz.scanner({"odin_report": ""})
+        self.assertEqual(lock_check.returncode, 0, lock_check.stdout + lock_check.stderr)
+        self.assertIn("odin: pinned", lock_check.stdout)
+        self.assertIn("llvm: Homebrew", lock_check.stdout)
 
-        # 2. Seatbelt profile permits /nix/store reads and BASE_ENV excludes Homebrew paths.
+        # 2. Seatbelt profile excludes /nix/store, permits extra_read_paths, and BASE_ENV is minimal OS PATH.
         with tempfile.TemporaryDirectory() as td:
-            profile = odin_fuzz.sandbox_profile(Path(td))
-            self.assertIn('(subpath "/nix/store")', profile)
+            llvm_root = Path(td) / "llvm-20"
+            llvm_root.mkdir()
+            profile = odin_fuzz.sandbox_profile(Path(td), extra_read_paths=(llvm_root,))
+            self.assertNotIn("/nix/store", profile)
+            self.assertIn(f'(subpath "{llvm_root.resolve()}")', profile)
             self.assertNotIn("/opt/homebrew", odin_fuzz.BASE_ENV["PATH"])
             self.assertNotIn("/usr/local", odin_fuzz.BASE_ENV["PATH"])
 
-        # 3. Packaged provenance checks with harmless stand-ins (fail closed on ambient/mismatch/override).
+        # 3. Standalone toolchain & scanner contract with harmless stand-ins.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
-            fake_store = root / "nix-store"
-            nix_bin = fake_store / "toolchain" / "bin"
-            ambient_bin = root / "ambient" / "bin"
-            pkg_root = fake_store / "odin-fuzz-pkg"
-            pkg_share = pkg_root / "share" / "odin-fuzz"
-            pkg_libexec = pkg_root / "libexec"
-            for d in (nix_bin, ambient_bin, pkg_share, pkg_libexec):
+            odin_bin = root / "odin-20" / "odin"
+            llvm20_bin = root / "llvm-20" / "bin"
+            llvm22_bin = root / "llvm-22" / "bin"
+            apple_bin = root / "apple" / "bin"
+            sdk_dir = root / "MacOSX.sdk"
+            for d in (odin_bin.parent, llvm20_bin, llvm22_bin, apple_bin, sdk_dir):
                 d.mkdir(parents=True)
-            for name in ("odin", "clang", "llvm-symbolizer", "dsymutil", "nm"):
-                (nix_bin / name).write_text("", encoding="utf-8")
-                (ambient_bin / name).write_text("", encoding="utf-8")
-            bundled_scan = pkg_libexec / "odin-fuzz-scan"
-            bundled_scan.write_text("", encoding="utf-8")
-            rogue_scan = root / "rogue-scan"
-            rogue_scan.write_text("", encoding="utf-8")
-
-            which_map = {name: str(nix_bin / name) for name in ("odin", "clang", "llvm-symbolizer", "dsymutil", "nm")}
-            which_map[str(nix_bin / "odin")] = str(nix_bin / "odin")
-            which_map[str(ambient_bin / "odin")] = str(ambient_bin / "odin")
-
-            def is_fake_store(p):
-                return bool(p) and str(Path(p).resolve()).startswith(str(fake_store) + "/")
+            odin_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            odin_bin.chmod(0o755)
+            for d in (llvm20_bin, llvm22_bin, apple_bin):
+                for name in ("clang", "llvm-symbolizer", "dsymutil", "llvm-nm"):
+                    p = d / name
+                    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    p.chmod(0o755)
+            prebuilt_scan = root / "prebuilt-scan"
+            prebuilt_scan.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            prebuilt_scan.chmod(0o755)
 
             def fake_check_output(cmd, **kwargs):
                 exe = str(cmd[0])
-                if cmd[1] == "report":
-                    return "Backend: LLVM 22.1.8\n"
-                if exe == str(nix_bin / "clang"):
-                    return "clang version 22.1.8\n"
-                if exe == str(nix_bin / "llvm-symbolizer"):
-                    return "LLVM version 22.1.8\n"
-                if exe == str(nix_bin / "dsymutil"):
-                    return "LLVM version 22.1.8\n"
-                return "Apple LLVM version 17.0.0\n"
+                if len(cmd) > 1 and cmd[1] == "report":
+                    return "Backend: LLVM 20.1.8\n"
+                if exe.startswith(str(llvm20_bin)):
+                    return "clang version 20.1.8\n" if exe.endswith("clang") else "LLVM version 20.1.8\n"
+                if exe.startswith(str(llvm22_bin)):
+                    return "clang version 22.1.8\n" if exe.endswith("clang") else "LLVM version 22.1.8\n"
+                return "Apple clang version 21.0.0\n"
 
-            with mock.patch.object(odin_fuzz, "is_nix_store_path", side_effect=is_fake_store), \
-                 mock.patch.object(odin_fuzz, "ROOT", pkg_share), \
-                 mock.patch.object(odin_fuzz.shutil, "which", side_effect=lambda n: which_map.get(n)), \
-                 mock.patch.object(odin_fuzz.subprocess, "check_output", side_effect=fake_check_output):
-                # Packaged happy path + identical --odin allowed.
-                pkg_env = {"ODIN_FUZZ_PACKAGED": "1", "ODIN": str(nix_bin / "odin"), "ODIN_FUZZ_SCANNER": str(bundled_scan)}
-                with mock.patch.dict(os.environ, pkg_env, clear=False):
+            with mock.patch.object(odin_fuzz.subprocess, "check_output", side_effect=fake_check_output):
+                # Strict ODIN_FUZZ_LLVM_BIN match succeeds.
+                env_ok = {
+                    "ODIN": str(odin_bin),
+                    "ODIN_FUZZ_LLVM_BIN": str(llvm20_bin),
+                    "SDKROOT": str(sdk_dir),
+                    "ODIN_FUZZ_SCANNER": str(prebuilt_scan),
+                }
+                with mock.patch.dict(os.environ, env_ok, clear=False):
                     chain = odin_fuzz.toolchain()
-                    self.assertEqual(chain["odin"], str((nix_bin / "odin").resolve()))
-                    self.assertEqual(chain["clang"], str((nix_bin / "clang").resolve()))
-                    self.assertEqual(chain["dsymutil"], str((nix_bin / "dsymutil").resolve()))
-                    chain_same = odin_fuzz.toolchain(str(nix_bin / "odin"))
-                    self.assertEqual(chain_same["odin"], str((nix_bin / "odin").resolve()))
-                    self.assertEqual(odin_fuzz.scanner({"odin_report": ""}), bundled_scan.resolve())
-                    # Refuses different --odin override in packaged mode.
-                    with self.assertRaises(odin_fuzz.ToolError):
-                        odin_fuzz.toolchain(str(ambient_bin / "odin"))
-                    # Refuses ODIN_FUZZ_SCANNER substitution in packaged mode.
-                    with mock.patch.dict(os.environ, {**pkg_env, "ODIN_FUZZ_SCANNER": str(rogue_scan)}, clear=False):
-                        with self.assertRaises(odin_fuzz.ToolError):
-                            odin_fuzz.scanner({"odin_report": ""})
+                    self.assertEqual(chain["odin"], str(odin_bin))
+                    self.assertEqual(chain["llvm_major"], "20")
+                    self.assertEqual(chain["clang"], str(llvm20_bin / "clang"))
+                    self.assertEqual(chain["symbolizer"], str(llvm20_bin / "llvm-symbolizer"))
+                    self.assertEqual(chain["dsymutil"], str(llvm20_bin / "dsymutil"))
+                    self.assertEqual(chain["nm"], str(llvm20_bin / "llvm-nm"))
+                    self.assertEqual(chain["sdk"], str(sdk_dir))
+                    self.assertEqual(odin_fuzz.scanner(chain, thread_count=1), prebuilt_scan)
 
-                # Refuses non-store ODIN in packaged mode.
-                with mock.patch.dict(os.environ, {"ODIN_FUZZ_PACKAGED": "1", "ODIN": str(ambient_bin / "odin")}, clear=False):
+                # Mismatched LLVM major in ODIN_FUZZ_LLVM_BIN fails closed.
+                with mock.patch.dict(os.environ, {**env_ok, "ODIN_FUZZ_LLVM_BIN": str(llvm22_bin)}, clear=False):
                     with self.assertRaises(odin_fuzz.ToolError):
                         odin_fuzz.toolchain()
 
-                # Refuses ambient (non-store) or Apple-mismatched LLVM tool on PATH (no Homebrew fallback).
-                bad_which = {**which_map, "dsymutil": str(ambient_bin / "dsymutil")}
-                with mock.patch.dict(os.environ, pkg_env, clear=False), \
-                     mock.patch.object(odin_fuzz.shutil, "which", side_effect=lambda n: bad_which.get(n)):
+                # Apple clang fails closed.
+                with mock.patch.dict(os.environ, {**env_ok, "ODIN_FUZZ_LLVM_BIN": str(apple_bin)}, clear=False):
                     with self.assertRaises(odin_fuzz.ToolError):
                         odin_fuzz.toolchain()
 
-                # Refuses unpackaged mode even with valid store tools on PATH.
-                with mock.patch.dict(os.environ, {"ODIN_FUZZ_PACKAGED": "", "ODIN": str(nix_bin / "odin")}, clear=False):
+                # Non-executable ODIN_FUZZ_SCANNER fails closed.
+                bad_scan = root / "missing-scan"
+                with mock.patch.dict(os.environ, {**env_ok, "ODIN_FUZZ_SCANNER": str(bad_scan)}, clear=False):
                     with self.assertRaises(odin_fuzz.ToolError):
-                        odin_fuzz.toolchain()
-                    with self.assertRaises(odin_fuzz.ToolError):
-                        odin_fuzz.scanner({"odin_report": ""})
+                        odin_fuzz.scanner(chain, thread_count=1)
 
     def test_explore_thread_count_option_validation_and_forwarding(self):
         from unittest import mock
         sys.path.insert(0, str(ROOT / "tool"))
         import odin_fuzz
 
-        # 1. Stand-in proof: build_application forwards -thread-count:1 in both LLVM-IR and fallback builds,
+        # 1. Stand-in proof: build_application forwards -thread-count:1 and -isysroot in LLVM-IR and fallback builds,
         #    retaining all flags, and rejects non-positive thread counts.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1546,7 +1530,7 @@ main :: proc() {
             build_dir = root / "build"
             build_dir.mkdir()
             settings = {"collections": {"shared": "shared"}, "odin_flags": ["-define:FOO=1"], "linker_flags": []}
-            chain = {"odin": "/nix/store/fake-odin/bin/odin", "clang": "/nix/store/fake-clang/bin/clang", "nm": None}
+            chain = {"odin": "/opt/fake/bin/odin", "clang": "/opt/fake/bin/clang", "nm": None, "sdk": "/fake/MacOSX.sdk"}
 
             with self.assertRaises(odin_fuzz.ToolError):
                 odin_fuzz.build_application({"path": "src"}, initial, chain, settings, build_dir, thread_count=0)
@@ -1578,13 +1562,12 @@ main :: proc() {
             self.assertIn("-build-mode:llvm-ir", seen_cmds[0])
             self.assertIn("-use-single-module", seen_cmds[0])
 
-        # 2. Packaged CLI validation & real single-thread target compilation with LLVM 23 coverage.
-        if os.environ.get("ODIN_FUZZ_BIN"):
-            with tempfile.TemporaryDirectory() as td:
-                proj = Path(td) / "proj"
-                work = Path(td) / "work"
-                write_files(proj, {
-                    "src/main.odin": '''package app
+        # 2. Live CLI validation & real single-thread target compilation with LLVM SanitizerCoverage.
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "proj"
+            work = Path(td) / "work"
+            write_files(proj, {
+                "src/main.odin": '''package app
 import "core:os"
 main :: proc() {
 	if len(os.args) > 1 && os.args[1] == "ok" {
@@ -1592,20 +1575,22 @@ main :: proc() {
 	}
 }
 ''',
-                })
-                bad0 = run_cli("explore", proj, "--work-dir", work, "--thread-count", "0")
-                self.assertEqual(bad0.returncode, 2, bad0.stdout + bad0.stderr)
-                bad_neg = run_cli("explore", proj, "--work-dir", work, "--thread-count", "-1")
-                self.assertEqual(bad_neg.returncode, 2, bad_neg.stdout + bad_neg.stderr)
+            })
+            bad0 = run_cli("explore", proj, "--work-dir", work, "--thread-count", "0")
+            self.assertEqual(bad0.returncode, 2, bad0.stdout + bad0.stderr)
+            bad_neg = run_cli("explore", proj, "--work-dir", work, "--thread-count", "-1")
+            self.assertEqual(bad_neg.returncode, 2, bad_neg.stdout + bad_neg.stderr)
+            bad_scan = run_cli("scan", proj, "--work-dir", work, "--thread-count", "0")
+            self.assertEqual(bad_scan.returncode, 2, bad_scan.stdout + bad_scan.stderr)
 
-                res = run_cli("explore", proj, "--work-dir", work, "--budget", "8", "--max-cases", "10", "--seed", "1", "--thread-count", "1")
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                run_dir, _ = latest_report(work)
-                summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
-                self.assertEqual(summary["status"], "ok")
-                self.assertEqual(summary["finding_count"], 0)
-                self.assertEqual(summary["applications"][0]["coverage_mode"], "llvm_sancov")
-                self.assertGreater(summary["applications"][0]["first_party_edges_hit"], 0)
+            res = run_cli("explore", proj, "--work-dir", work, "--budget", "8", "--max-cases", "10", "--seed", "1", "--thread-count", "1")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            run_dir, _ = latest_report(work)
+            summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "ok")
+            self.assertEqual(summary["finding_count"], 0)
+            self.assertEqual(summary["applications"][0]["coverage_mode"], "llvm_sancov")
+            self.assertGreater(summary["applications"][0]["first_party_edges_hit"], 0)
 
     def test_scan_schema_tags_string_escapes_and_case_lines(self):
         source = r'''package fixture

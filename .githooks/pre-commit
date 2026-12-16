@@ -1,5 +1,4 @@
 #!/bin/sh
 set -eu
 root=$(git rev-parse --show-toplevel)
-"$root/tool/dev" check-publication --staged
-exec "$root/tool/check-deps"
+exec python3 -I "$root/tool/check-publication" --staged

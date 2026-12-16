@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "platform": "aarch64-darwin",
+  "odin": {
+    "version": "dev-2026-12",
+    "commit": "709b1cf510c95f4890976aae2f57e06e2efde230",
+    "repository": "odin-lang/Odin",
+    "archive": "Odin-709b1cf510c95f4890976aae2f57e06e2efde230.tar.gz",
+    "url": "https://codeload.github.com/odin-lang/Odin/tar.gz/709b1cf510c95f4890976aae2f57e06e2efde230",
+    "sha256": "c8a856c67d07dbc7990b965fa6cf39b9843a3af1883db466da9dfeffd2ae562f",
+    "llvm_major": "23"
+  },
+  "llvm": {
+    "provider": "homebrew",
+    "formula": "llvm",
+    "lld_formula": "lld",
+    "major": "23",
+    "min_version": "23.1.7",
+    "repository": "llvm/llvm-project"
+  }
+}
