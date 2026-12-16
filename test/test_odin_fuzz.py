@@ -1658,6 +1658,72 @@ main :: proc() {
             self.assertEqual([b["body_start"] for b in cases], [line + 1 for line in expected_lines])
             self.assertEqual([b["strings"] for b in cases], [["first"], ["second"]])
 
+    def test_library_path_rpath_dylib_explore_replay_and_sibling_denial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            lib_dir = root / "external_libs"
+            lib_dir.mkdir()
+            sibling_secret = lib_dir / "sibling_secret.txt"
+            sibling_secret.write_text("do-not-read\n", encoding="utf-8")
+            probe_c = lib_dir / "probe.c"
+            probe_c.write_text("int probe_value(void) { return 42; }\n", encoding="utf-8")
+            probe_dylib = lib_dir / "libprobe.dylib"
+            subprocess.check_call([
+                "/usr/bin/clang", "-shared", "-install_name", "@rpath/libprobe.dylib",
+                str(probe_c), "-o", str(probe_dylib),
+            ])
+
+            proj = root / "proj"
+            work = root / "work"
+            write_files(proj, {
+                "odin-fuzz.json": json.dumps({"linker_flags": ["-lprobe"]}),
+                "src/main.odin": f'''package app
+import "core:os"
+
+foreign import probe "system:probe"
+foreign probe {{
+	probe_value :: proc() -> i32 ---
+}}
+
+main :: proc() {{
+	val := probe_value()
+	if val != 42 {{
+		os.exit(9)
+	}}
+	// Sibling file in the @rpath dylib directory must remain denied by Seatbelt.
+	if _, err := os.read_entire_file("{sibling_secret}", context.allocator); err == nil {{
+		assert(false, "sandbox unexpectedly allowed reading sibling file in rpath dir")
+	}}
+	if len(os.args) > 1 && os.args[1] == "--boom" {{
+		assert(false, "rpath dylib boom")
+	}}
+}}
+''',
+            })
+            explore_env = {**os.environ, "LIBRARY_PATH": str(lib_dir)}
+            res = subprocess.run(
+                [*CLI, "explore", str(proj), "--work-dir", str(work),
+                 "--budget", "15", "--max-cases", "80", "--seed", "1", "--thread-count", "1"],
+                cwd=ROOT, env=explore_env, capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            run_dir, report = latest_report(work)
+            summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["applications"][0]["coverage_mode"], "llvm_sancov")
+            self.assertGreater(summary["applications"][0]["first_party_edges_hit"], 0)
+            findings = report["applications"][0]["findings"]
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["kind"], "runtime assertion")
+
+            # Replay must work without LIBRARY_PATH set in the caller environment.
+            replay_env = {k: v for k, v in os.environ.items() if k != "LIBRARY_PATH"}
+            rep = subprocess.run(
+                [*CLI, "reproduce", findings[0]["directory"]],
+                cwd=ROOT, env=replay_env, capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(rep.returncode, 1, rep.stdout + rep.stderr)
+            self.assertIn("Confirmed failure reproduced.", rep.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

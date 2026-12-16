@@ -16,7 +16,9 @@ Downstream projects consume `odin-fuzz` directly from a tagged public GitHub sou
   - By default, `odin-fuzz` compiles `<odin-fuzz-root>/src` on demand with the resolved `odin` compiler and caches `odin-fuzz-scan` by content + compiler digest under `ODIN_FUZZ_SCANNER_CACHE` (if set), `<odin-fuzz-root>/.local/cache/scanner/`, or a per-user temp directory when the checkout is read-only.
   - Consumers may alternatively prebuild `src/` themselves and pass `ODIN_FUZZ_SCANNER=/path/to/odin-fuzz-scan`.
 - **Per-invocation compiler thread control:** pass `--thread-count N` (e.g. `--thread-count 1`) on `scan` and `explore` to forward `-thread-count:N` to both automatic scanner builds and target application builds without baking it into scripts or config.
-- **Sandbox LLVM runtime allowance:** target executions and replays run under `/usr/bin/sandbox-exec` and automatically allow read-only access to the resolved LLVM prefix (for `libclang_rt.asan_osx_dynamic.dylib` and `llvm-symbolizer`) alongside standard macOS/Homebrew system directories.
+- **Sandbox LLVM & `@rpath` dylib runtime allowance:**
+  - When `LIBRARY_PATH` is set during `explore` (for example `LIBRARY_PATH="$ODIN_ROOT/vendor/raylib/macos"` for dynamic `@rpath/libraylib.620.dylib` interposition), `odin-fuzz` automatically appends `-Wl,-rpath,<dir>` for each existing `LIBRARY_PATH` directory during both `llvm_sancov` and fallback ASan linking so `odin-fuzz.json` stays free of machine-specific paths.
+  - Target executions and `reproduce` replays run under `/usr/bin/sandbox-exec` and automatically grant read-only access to the resolved LLVM prefix (for `libclang_rt.asan_osx_dynamic.dylib` and `llvm-symbolizer`) and narrow file-only `(literal ...)` read access to exact `@rpath` dylibs resolved from the built binary's `LC_LOAD_DYLIB` / `LC_RPATH` entries (sibling files in the dylib's directory remain denied).
 
 ## Commands and two-stage workflow
 
