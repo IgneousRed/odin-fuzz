@@ -28,7 +28,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 FORMAT_VERSION = 3
 DEFAULT_BUDGET = 30.0
 DEFAULT_THREAD_COUNT = 2
@@ -1453,6 +1453,111 @@ def _build_env(chain):
     return env
 
 
+def _library_path_rpath_flags(build_env):
+    flags = []
+    seen = set()
+    for raw in build_env.get("LIBRARY_PATH", "").split(os.pathsep):
+        raw = raw.strip()
+        if not raw:
+            continue
+        directory = Path(raw).expanduser()
+        try:
+            if not directory.is_dir():
+                continue
+            resolved = str(directory.resolve())
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            flags.append(f"-Wl,-rpath,{resolved}")
+    return flags
+
+
+_MACHO_RPATH_DYLIB_CACHE = {}
+
+
+def _macho_linked_rpath_dylibs(binary_path):
+    """Resolve @rpath dylibs referenced by a Mach-O binary via its LC_RPATH entries."""
+    binary = Path(binary_path)
+    try:
+        st = binary.stat()
+    except OSError:
+        return ()
+    key = (str(binary.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _MACHO_RPATH_DYLIB_CACHE.get(key)
+    if cached is not None:
+        return cached
+    otool = shutil.which("otool") or "/usr/bin/otool"
+    if not Path(otool).is_file():
+        return ()
+
+    def parse_rpaths(path):
+        try:
+            out = subprocess.check_output([otool, "-l", str(path)], stderr=subprocess.DEVNULL, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        rpaths = []
+        lines = out.splitlines()
+        for i, line in enumerate(lines):
+            if "cmd LC_RPATH" in line:
+                for follow in lines[i + 1:i + 6]:
+                    m = re.match(r"^\s*path\s+(.+?)\s+\(offset\s+\d+\)\s*$", follow)
+                    if m:
+                        raw = m.group(1)
+                        try:
+                            if raw.startswith(("@loader_path", "@executable_path")):
+                                suffix = raw.split("/", 1)[1] if "/" in raw else ""
+                                resolved_dir = (Path(path).parent / suffix).resolve()
+                            else:
+                                resolved_dir = Path(raw).resolve()
+                        except OSError:
+                            break
+                        if resolved_dir.is_dir() and resolved_dir not in rpaths:
+                            rpaths.append(resolved_dir)
+                        break
+        return rpaths
+
+    def parse_rpath_deps(path):
+        try:
+            out = subprocess.check_output([otool, "-L", str(path)], stderr=subprocess.DEVNULL, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        deps = []
+        for line in out.splitlines()[1:]:
+            m = re.match(r"^\s*@rpath/(.+?)\s+\(compatibility version", line)
+            if m:
+                deps.append(m.group(1))
+        return deps
+
+    rpaths = parse_rpaths(binary)
+    resolved_files = []
+    seen_files = set()
+    queue = deque([binary])
+    visited_bins = {binary.resolve()}
+    while queue and len(resolved_files) < 32:
+        current = queue.popleft()
+        cur_rpaths = rpaths if current == binary else [*parse_rpaths(current), *rpaths]
+        for rel in parse_rpath_deps(current):
+            for rdir in cur_rpaths:
+                candidate = rdir / rel
+                try:
+                    if not candidate.is_file():
+                        continue
+                    resolved = candidate.resolve()
+                except OSError:
+                    continue
+                if resolved not in seen_files:
+                    seen_files.add(resolved)
+                    resolved_files.append(resolved)
+                    if resolved not in visited_bins and len(visited_bins) < 32:
+                        visited_bins.add(resolved)
+                        queue.append(resolved)
+                break
+    result = tuple(resolved_files)
+    _MACHO_RPATH_DYLIB_CACHE[key] = result
+    return result
+
+
 def build_application(app, initial, chain, settings, directory, thread_count=DEFAULT_THREAD_COUNT):
     if not is_strict_int(thread_count) or thread_count < 1:
         raise ToolError("thread-count must be a positive integer")
@@ -1462,6 +1567,7 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
     flags = [f"-collection:{name}={initial / path}" for name, path in settings["collections"].items()]
     coverage_mode = "none"
     build_env = _build_env(chain)
+    rpath_flags = _library_path_rpath_flags(build_env)
 
     if chain.get("clang"):
         ir_dir = directory / "ir"
@@ -1498,7 +1604,8 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
                     objs.append(str(obj))
             if obj_ok:
                 link_res = run(
-                    [chain["clang"], *sdk_flags, *objs, str(shim_o), "-fsanitize=address", *settings["linker_flags"], "-o", str(binary)],
+                    [chain["clang"], *sdk_flags, *objs, str(shim_o), "-fsanitize=address",
+                     *settings["linker_flags"], *rpath_flags, "-o", str(binary)],
                     cwd=initial, timeout=BUILD_TIMEOUT, log=directory / "coverage-link.log", env=build_env, fsize_limit=None,
                 )
                 if link_res["returncode"] == 0 and binary.is_file():
@@ -1511,8 +1618,9 @@ def build_application(app, initial, chain, settings, directory, thread_count=DEF
 
     if coverage_mode == "none":
         fallback_flags = list(flags)
-        if settings["linker_flags"]:
-            fallback_flags.append("-extra-linker-flags:" + shlex.join(settings["linker_flags"]))
+        fallback_linker = [*settings["linker_flags"], *rpath_flags]
+        if fallback_linker:
+            fallback_flags.append("-extra-linker-flags:" + shlex.join(fallback_linker))
         result = run([chain["odin"], "build", initial / app["path"], "-debug", "-sanitize:address", f"-thread-count:{thread_count}",
                       f"-out:{binary}", *fallback_flags, *settings["odin_flags"]], cwd=initial,
                      timeout=BUILD_TIMEOUT, log=directory / "build.log", env=build_env, fsize_limit=None)
@@ -1532,11 +1640,11 @@ def seatbelt_quote(path):
     return json.dumps(text, ensure_ascii=False)
 
 
-def sandbox_profile(workspace, *, runtime_dir=None, extra_read_paths=(), tcp_port=None, unix_socket_dir=None):
+def sandbox_profile(workspace, *, runtime_dir=None, extra_read_paths=(), extra_read_files=(), tcp_port=None, unix_socket_dir=None):
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
         raise ToolError("application execution requires macOS sandbox-exec")
     # Deny external network, external writes, and reading file data outside the
-    # disposable workspace, read-only runtime dir, LLVM runtime libs, and system runtime directories.
+    # disposable workspace, read-only runtime dir, LLVM runtime libs, linked @rpath dylibs, and system runtime directories.
     # file-read-metadata stays permitted so dyld and getcwd/realpath can resolve ancestor paths.
     trusted = [
         "/System", "/usr", "/bin", "/sbin", "/Library", "/opt/homebrew", "/usr/local",
@@ -1549,6 +1657,13 @@ def sandbox_profile(workspace, *, runtime_dir=None, extra_read_paths=(), tcp_por
         if extra is not None and extra not in read_paths:
             read_paths.append(extra)
     read_rules = [f"(subpath {seatbelt_quote(path)})" for path in read_paths]
+    seen_files = set()
+    for extra_file in extra_read_files:
+        if extra_file is not None:
+            quoted = seatbelt_quote(extra_file)
+            if quoted not in seen_files:
+                seen_files.add(quoted)
+                read_rules.append(f"(literal {quoted})")
     read_rules.append('(literal "/")')
     write_rules = [f"(subpath {seatbelt_quote(workspace)})", '(literal "/dev/null")']
     net_allows = []
@@ -1979,9 +2094,10 @@ def execute_case(initial, case, scratch, environment, timeout, app_config=None, 
                 llvm_root = sym_path.parents[1] if sym_path.parent.name == "bin" else sym_path.parent
                 if llvm_root.is_dir():
                     extra_read_paths.append(llvm_root)
+            extra_read_files = _macho_linked_rpath_dylibs(app_binary)
             profile = sandbox_profile(
                 workspace, runtime_dir=runtime_dir, extra_read_paths=extra_read_paths,
-                tcp_port=tcp_port, unix_socket_dir=sock_dir,
+                extra_read_files=extra_read_files, tcp_port=tcp_port, unix_socket_dir=sock_dir,
             )
             result = run([app_binary, *argv], cwd=workspace,
                          timeout=timeout, log=scratch / f"step-{idx}.stdout", env=env, stdin=stdin_path,
