@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Audit the Git index (default) or an exact revision before public publication.
+
+This is a conservative accidental-disclosure guard, not a secret-scanner guarantee.
+It prints paths and categories, never matching secret values. No files are changed.
+"""
+import argparse
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+
+RESERVED = {'.private', '.local', '.work', '.vendor', '.tmp', '.deps', '.env',
+            '.DS_Store', '__pycache__', '.venv', 'node_modules', '.ssh', '.aws', '.gnupg'}
+LEGACY_ROOTS = {'docs', 'tests', 'scripts', 'notes', 'todo', 'rework'}
+SECRET = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|'
+                    rb'gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|'
+                    rb'AKIA[0-9A-Z]{16}')
+
+
+def git(root, *arguments):
+    return subprocess.check_output(['git', '--no-replace-objects', '-C', str(root),
+                                    *arguments], stderr=subprocess.PIPE)
+
+
+def read_blob(batch, oid):
+    # One request at a time bounds memory to the largest blob and avoids pipe deadlocks.
+    batch.stdin.write(oid + b'\n')
+    batch.stdin.flush()
+    header = batch.stdout.readline().split()
+    if len(header) != 3 or header[:2] != [oid, b'blob']:
+        raise ValueError('missing or invalid Git blob ' + oid.decode())
+    size = int(header[2])
+    data = batch.stdout.read(size)
+    if len(data) != size or batch.stdout.read(1) != b'\n':
+        raise ValueError('incomplete Git blob ' + oid.decode())
+    return data
+
+
+def check_rules(metadata, errors):
+    # Have Git interpret patterns, overrides and attributes from just the audited
+    # snapshot, independent of checkout edits, hooks and local/global overrides.
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ATTR_NOSYSTEM='1')
+    with tempfile.TemporaryDirectory() as directory:
+        env['XDG_CONFIG_HOME'] = directory  # Also isolate Git's default ignore and attributes files.
+
+        def run(*args):
+            return subprocess.run(['git', '-C', directory, *args], env=env, capture_output=True)
+
+        run('init', '-q', '--template=').check_returncode()
+        for name, data in metadata.items():
+            (Path(directory) / name).write_bytes(data)
+        reserved = ('.private', '.local', '.work')
+        ignored = run('check-ignore', '--no-index', '--', 'AGENTS.md', *(name + '/' for name in reserved))
+        if ignored.returncode != 1:
+            ignored.check_returncode()
+        excluded = ignored.stdout.decode().splitlines()
+        attrs = run('check-attr', '-z', 'export-ignore', '--', 'AGENTS.md', *reserved)
+        attrs.check_returncode()
+        values = attrs.stdout.decode().split('\0')[2::3]
+        if len(values) != 1 + len(reserved):
+            raise ValueError('incomplete Git attributes response')
+        if 'AGENTS.md' in excluded or values[0] == 'set':
+            errors.append('AGENTS.md must be public, not ignored or export-ignored')
+        for name, value in zip(reserved, values[1:]):
+            if name + '/' not in excluded:
+                errors.append('.gitignore: missing root exclusion for ' + name)
+            if value != 'set':
+                errors.append('.gitattributes: missing export exclusion for ' + name)
+
+
+def unsafe_link(path, links):
+    # Resolve only links in this snapshot. A link to "." can turn an apparently
+    # internal "link/../file" into a reference outside the checkout.
+    parent = path.parent
+    pending = list(reversed(links[path].parts))
+    followed = 1
+    while pending:
+        part = pending.pop()
+        if part.startswith('/') or part in RESERVED or part == '.git':
+            return True
+        if part == '..':
+            if parent == PurePosixPath('.'):
+                return True
+            parent = parent.parent
+        elif parent / part in links:
+            followed += 1
+            if followed > 40:  # Bound cycles and excessive symlink expansion.
+                return True
+            pending.extend(reversed(links[parent / part].parts))
+        else:
+            parent /= part
+    return False
+
+
+def audit(root, revision=None):
+    if revision is not None:
+        commit = git(root, 'rev-parse', '--verify', '--end-of-options', revision + '^{commit}').decode().strip()
+        entries = git(root, 'ls-tree', '-rz', commit).split(b'\0')
+    else:
+        entries = git(root, 'ls-files', '--stage', '-z').split(b'\0')
+    errors = []
+    paths = set()
+    metadata = {}
+    links = {}
+    with subprocess.Popen(['git', '--no-replace-objects', '-C', str(root), 'cat-file', '--batch'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as batch:
+        for entry in filter(None, entries):
+            fields, raw_path = entry.split(b'\t', 1)
+            if revision is not None:
+                mode, stage_or_type, oid = fields.split()
+            else:
+                mode, oid, stage_or_type = fields.split()
+            path = raw_path.decode('utf-8', errors='surrogateescape')
+            parts = PurePosixPath(path).parts
+            paths.add(path)
+            if (any(part in RESERVED for part in parts) or parts[0] in LEGACY_ROOTS
+                    or any(part.startswith('.env.') and not part.endswith(('.example', '.sample', '.template'))
+                           for part in parts)
+                    or any(part.lower() in {'credentials.json', 'id_rsa', 'id_ed25519', '.netrc'} for part in parts)):
+                errors.append(path + ': reserved/private/local or unclassified path')
+                continue
+            if revision is None and stage_or_type != b'0':
+                errors.append(path + ': unresolved index entry')
+                continue
+            if mode == b'160000':
+                errors.append(path + ': gitlink requires explicit publication review')
+                continue
+            data = read_blob(batch, oid)
+            if SECRET.search(data):
+                errors.append(path + ': possible secret')
+            if mode == b'120000':
+                links[PurePosixPath(path)] = PurePosixPath(data.decode('utf-8', errors='surrogateescape'))
+            if path in ('.gitignore', '.gitattributes'):
+                if mode == b'120000':
+                    errors.append(path + ': Git rules must be regular files')
+                else:
+                    metadata[path] = data
+    if batch.returncode:
+        raise ValueError('Git blob reader failed')
+    for path in links:
+        if unsafe_link(path, links):
+            errors.append(str(path) + ': symlink escapes public source or exceeds traversal limit')
+    for required in ('LICENSE', 'AGENTS.md', '.gitignore', '.gitattributes'):
+        if required not in paths:
+            errors.append(required + ': required public file missing')
+    if len(metadata) == 2:
+        check_rules(metadata, errors)
+    email = subprocess.run(['git', '-C', str(root), 'config', '--show-scope', '-z', '--get-all', 'user.email'],
+                           capture_output=True)
+    if email.returncode != 1:
+        email.check_returncode()
+    if any(scope in (b'local', b'worktree') for scope in email.stdout.split(b'\0')[::2]):
+        errors.append('remove repository-local or worktree user.email override')
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('project', nargs='?', type=Path, default=Path.cwd())
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument('--staged', action='store_true', help='check index (the default)')
+    choice.add_argument('--revision', help='check a commit tree instead of the index')
+    args = parser.parse_args()
+    root = Path(os.fsdecode(git(args.project, 'rev-parse', '--show-toplevel').removesuffix(b'\n')))
+    errors = audit(root, args.revision)
+    if errors:
+        for error in errors:
+            print('check-publication: ' + error, file=sys.stderr)
+        return 1
+    print('Public source audit passed; ignored/untracked files are not publication inputs.')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print('check-publication: unable to audit: ' + str(error), file=sys.stderr)
+        raise SystemExit(2)

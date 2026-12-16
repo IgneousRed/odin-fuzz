@@ -14,14 +14,17 @@ Only failures that reproduce with the exact same diagnostic identity and failing
 
 One-time system prerequisites (no third-party Python packages, credentials, sibling checkouts, or pre-existing caches required):
 
-1. **macOS 26+ (`aarch64-darwin`)** with `/usr/bin/sandbox-exec`. Apple Silicon macOS is the only supported host platform.
-2. **Nix** (with flakes enabled) to provide the locked **Odin** (`dev-2026-11a:9a6991685`), matching **LLVM 23.1.6** (`clang`, `llvm-symbolizer`, `dsymutil`, `llvm-nm`), and **Python 3.15.2** toolchain via the pinned `nix-deps` flake input (`IgneousRed/nix-deps`).
+1. **Apple Silicon macOS (`aarch64-darwin`)** with Xcode Command Line Tools (`xcode-select --install`, providing `/usr/bin/sandbox-exec` and `xcrun --show-sdk-path`).
+2. **Python 3.9+** (standard library only; e.g. macOS or Homebrew `python3`).
+3. **Homebrew `llvm` and `lld`** (`brew install llvm lld`, LLVM 23.1.7+ / LLD 23.1.7+; LLVM 22.1.8+ is required on macOS 27+ for AddressSanitizer startup) and a **matching Odin compiler** whose `odin report` LLVM backend matches the installed non-Apple LLVM major version:
+   - Run `./tool/dev`, which uses `./tool/odin-path` to reuse or build the verified Odin source release locked in `toolchain.lock.json` (`dev-2026-12` at `709b1cf510c95f4890976aae2f57e06e2efde230`, built against `/opt/homebrew/opt/llvm/bin/llvm-config` and Apple CLT `CXX=/usr/bin/clang++`) in the durable shared pool `${XDG_DATA_HOME:-$HOME/.local/share}/dev-pool/odin`, with `/opt/homebrew/opt/lld/bin` and `/opt/homebrew/opt/llvm/bin` first on `PATH`.
+   - Or supply your own compatible `odin` + matching LLVM `bin/` via `--odin` / `ODIN` and `ODIN_FUZZ_LLVM_BIN` / `ODIN_FUZZ_LLD_BIN` / `PATH`.
 
 ```sh
-nix run . -- doctor
+./tool/dev python3 odin-fuzz doctor
 ```
 
-Consumers install or run the canonical Nix package (`packages.<system>.default` / `apps.<system>.default` / `lib.mkOdinFuzz`), which ships an immutable prebuilt scanner (`libexec/odin-fuzz-scan`) and exposes a single `odin-fuzz` executable locked to its pinned Nix `ODIN`, `ODIN_FUZZ_SCANNER`, and matching LLVM tools. Direct unpackaged checkout execution, ambient/Homebrew tool or scanner fallbacks, and environment substitutions all fail closed.
+Direct execution (`python3 odin-fuzz <args>`) resolves `odin` from `--odin` / `ODIN` / `PATH`, resolves matching non-Apple LLVM tools from `ODIN_FUZZ_LLVM_BIN` / `PATH` / Homebrew (`/opt/homebrew/opt/llvm@<major>/bin`, `/opt/homebrew/opt/llvm/bin`), resolves matching `ld64.lld` from `ODIN_FUZZ_LLD_BIN` / Homebrew (`/opt/homebrew/opt/lld/bin`) / `PATH`, and compiles and caches the Odin AST scanner (`src/`) automatically into `.local/cache/scanner/` (or `ODIN_FUZZ_SCANNER_CACHE`, or a prebuilt executable via `ODIN_FUZZ_SCANNER`).
 
 ## Usage
 
@@ -32,7 +35,7 @@ python3 odin-fuzz explore /path/to/project --budget 30
 python3 odin-fuzz reproduce /path/to/finding-directory
 ```
 
-- `doctor` prints the resolved `odin`, `odin_report`, `symbolizer`, `clang`, `dsymutil`, and `nm` paths.
+- `doctor` prints the resolved `odin`, `odin_report`, `llvm_major`, `symbolizer`, `clang`, `dsymutil`, `nm`, `lld` (when present), and `sdk` paths.
 - `scan` inspects macOS-active Odin sources, inventories application packages and interfaces, and writes `discovery.json`.
 - `explore` snapshots the project, builds each supported application with `-debug -sanitize:address`, evolves single-step and multi-step inputs using SanitizerCoverage (`edge,trace-pc-guard,trace-cmp`), runtime `runtime::string_eq` feedback, and Odin AST branch/schema extraction, confirms and shrinks failures across fresh-state replays, and writes:
   - `summary.json`: high-level QA metrics and run/finding paths (`status`, `finding_count`, `finding_dirs`, and per-app counts) for automated verification.
@@ -43,10 +46,13 @@ python3 odin-fuzz reproduce /path/to/finding-directory
 Common options:
 
 - `--odin /path/to/odin` (or `ODIN` env var): select the Odin compiler.
+- `ODIN_FUZZ_LLVM_BIN` / `ODIN_FUZZ_LLD_BIN` env vars: explicitly select matching non-Apple LLVM and LLD `bin/` directories.
+- `ODIN_FUZZ_SCANNER` / `ODIN_FUZZ_SCANNER_CACHE` env vars: point to a prebuilt scanner binary or custom scanner build cache directory.
+- `SDKROOT` env var: override the macOS SDK path (defaults to `xcrun --show-sdk-path`).
 - `--work-dir /path/to/output`: override output root (defaults to `<project>/.work/odin-fuzz/`).
 - `--corpus-dir /path/to/corpus`: persistent directory on `explore` to load prior coverage-winning cases and save newly discovered cases.
 - `--exclude <relpath>` (repeatable on `scan`/`explore`): exclude a project-relative file or directory without editing the target project.
-- `--budget SECONDS` (default `30`), `--seed N` (default `1`), `--max-cases N` (`0` uses `--budget`), `--timeout SECONDS` (default `2.0` per step), `--thread-count N` (default `2`, positive integer; pass `--thread-count 1` per invocation to compile target apps with `-thread-count:1`).
+- `--budget SECONDS` (default `30`), `--seed N` (default `1`), `--max-cases N` (`0` uses `--budget`), `--timeout SECONDS` (default `2.0` per step), `--thread-count N` (default `2`, positive integer on `scan` and `explore`; pass `--thread-count 1` per invocation to compile scanner and target apps with `-thread-count:1`).
 
 | Exit code | Meaning |
 | --- | --- |
@@ -56,26 +62,23 @@ Common options:
 
 ## Project adoption and documentation
 
-- See [GUIDE.md](GUIDE.md) for the self-contained target adoption checklist, minimal `odin-fuzz.json` reference, and two-stage verification/triage workflow.
+- See [GUIDE.md](GUIDE.md) for the self-contained target adoption checklist, standalone consumer/scanner contract, minimal `odin-fuzz.json` reference, and two-stage verification/triage workflow.
 - See [doc/behavior.md](doc/behavior.md) for architecture details, sandbox containment boundaries, replay verification, finding-bundle sharing notes, and known limitations. Only run `odin-fuzz` on trusted projects.
 
 ## Development verification
 
-Run verification commands through the canonical Nix launcher (`tool/dev`), which realizes the locked toolchain into `.work/nix/environment`:
+Run verification commands through `./tool/dev` (reuses the verified shared Odin build via `./tool/odin-path` + Homebrew `llvm`/`lld`; pass `--offline` to verify zero-network rebuilds):
 
 ```sh
 ./tool/dev odin check src -vet -vet-tabs -vet-using-param -vet-nil-deref -vet-uninitialized -vet-atomic-access -strict-style -warnings-as-errors -vet-unused-procedures -vet-packages:src,effects,functions,state -strict-style-packages:src,effects,functions,state
-./tool/dev python3 -B test/test_dev.py
-./tool/dev python3 -m unittest -v test/test_odin_fuzz.py
+./tool/dev python3 -B test/test_odin_fuzz.py -v
 ```
 
-The vendored launcher executables (`tool/dev` and `tool/environment-exec.py`) come from `nix-deps` (`nix-project-dev`), pinned in `nix-project-dev.lock.json` (included in source exports; runtime activation does not read the lock or require `nix-deps`). `test/test_dev.py` checks vendored bytes and executable modes offline against `nix-project-dev.lock.json` alongside retained-capture and privacy/shell contracts, while common launcher behavior is tested in `nix-deps`'s `test/test_launcher.py`. Maintainers update the vendored launcher via `nix-deps`'s `tool/sync update CONSUMER --revision FULL_COMMIT --output NEW_REVIEW_WORKTREE` rather than editing the vendored executables directly.
-
-Before every commit, run the shared publication audit and read-only dependency freshness check (reports available upstream updates without mutating locks; fails on network errors):
+Before every commit, run the standalone publication audit; run the read-only dependency freshness check (`./tool/check-deps`, or `--offline` for pin validation without network access) only for dependency changes, requested maintenance, or required release preparation:
 
 ```sh
-./tool/dev check-publication --staged
-./tool/dev check-deps
+python3 -I tool/check-publication --staged
+./tool/check-deps
 ```
 
 ## License
