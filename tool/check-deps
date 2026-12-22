@@ -1,95 +1,354 @@
 #!/usr/bin/env python3
-"""Read-only upstream release check for toolchain.lock.json; never edits locks."""
+"""Read-only pin validation and upstream/provider check for toolchain.lock.json; never edits locks."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK_PATH = ROOT / "toolchain.lock.json"
+LOCK_RELPATH = "toolchain.lock.json"
+ODIN_PATH_RELPATH = "tool/odin-path"
+ODIN_PATH_SHA256 = "4847912f3365e2a4c8fe449b10e384dd91f25f286300e120e8830df84986cc90"
+GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/{repository}/releases/latest"
+HOMEBREW_FORMULA_URL = "https://formulae.brew.sh/api/formula/{formula}.json"
+USER_AGENT = "odin-fuzz-check-deps/1"
+HTTP_TIMEOUT_SECONDS = 20
+LLVM_COORDINATED_KEYS = ("llvm", "lld")
+STRIP_ENV_VARS = frozenset({
+    "SDKROOT", "DEVELOPER_DIR", "ODIN", "ODIN_ROOT", "ODIN_FUZZ_LLVM_BIN", "ODIN_FUZZ_LLD_BIN",
+})
+
+HEX40_RE = re.compile(r"[0-9a-f]{40}")
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+MAJOR_RE = re.compile(r"[1-9][0-9]*")
+VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)+")
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+FORMULA_RE = re.compile(r"[a-z0-9][a-z0-9@._+-]*")
+DEV_VERSION_RE = re.compile(r"dev-([0-9]{4}-[0-9]{2})")
 
 
-def fetch_latest_tag(repository):
-    url = f"https://api.github.com/repos/{repository}/releases/latest"
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "odin-fuzz-check-deps/1"}
+def is_strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def version_tuple(version):
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        raise ValueError(f"invalid dotted version: {version!r}")
+    return tuple(int(part) for part in version.split("."))
+
+
+def fetch_json(url, headers=None):
+    req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as response:
+        return json.load(response)
+
+
+def fetch_latest_odin_tag(repository, fetcher=fetch_json):
+    headers = {"Accept": "application/vnd.github+json"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=20) as response:
-        payload = json.load(response)
-    tag = payload.get("tag_name")
+    payload = fetcher(GITHUB_LATEST_RELEASE_URL.format(repository=repository), headers=headers)
+    tag = payload.get("tag_name") if isinstance(payload, dict) else None
     if not isinstance(tag, str) or not tag.strip():
         raise ValueError("missing release tag_name")
     return tag.strip()
 
 
-def installed_llvm_version(llvm_bin):
-    tool = Path(llvm_bin) / "llvm-config"
-    if not tool.is_file():
-        return None
+def fetch_homebrew_formula(formula, fetcher=fetch_json):
+    payload = fetcher(HOMEBREW_FORMULA_URL.format(formula=formula), headers={"Accept": "application/json"})
+    if not isinstance(payload, dict):
+        raise ValueError("unexpected Homebrew formula payload")
+    name = payload.get("name")
+    if name is not None and name != formula:
+        raise ValueError(f"formula name mismatch: expected {formula}, got {name!r}")
+    versions = payload.get("versions")
+    stable = versions.get("stable") if isinstance(versions, dict) else None
+    if not isinstance(stable, str) or not VERSION_RE.fullmatch(stable.strip()):
+        raise ValueError("missing or invalid versions.stable")
+    revision = payload.get("revision")
+    if not is_strict_int(revision) or revision < 0:
+        raise ValueError("missing or invalid numeric revision")
+    return stable.strip(), revision
+
+
+def read_regular_bytes(path, label, *, executable=False):
     try:
-        return subprocess.check_output([str(tool), "--version"], text=True, timeout=15).strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
+        mode = path.lstat().st_mode
+    except OSError as error:
+        raise ValueError(f"{label}: unable to stat: {error}") from error
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"{label}: must be a regular file")
+    if executable and not (mode & stat.S_IXUSR):
+        raise ValueError(f"{label}: must be executable")
+    return path.read_bytes()
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--offline", action="store_true", help="validate pins without network requests")
-    args = parser.parse_args(argv)
-    lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
-    if lock.get("schema") != 1:
-        raise ValueError("unsupported toolchain.lock.json schema")
-    odin = lock.get("odin")
-    llvm = lock.get("llvm")
+def git_run(root, *args):
+    git_exe = shutil.which("git") or "/usr/bin/git"
+    env = {key: value for key, value in os.environ.items() if key not in STRIP_ENV_VARS}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    try:
+        return subprocess.check_output(
+            [git_exe, "--no-replace-objects", "-C", str(root), *args],
+            env=env,
+            stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = (
+            error.stderr.decode("utf-8", errors="replace").strip()
+            if isinstance(error, subprocess.CalledProcessError)
+            else str(error)
+        )
+        raise ValueError(f"git {' '.join(args)} failed: {detail}") from error
+
+
+def load_staged_inputs(project_root):
+    # Read strictly from Git index blobs so uncommitted worktree edits never affect staged checks.
+    git_root = Path(os.fsdecode(git_run(project_root, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
+    required = {LOCK_RELPATH: False, ODIN_PATH_RELPATH: True}
+    raw = git_run(git_root, "ls-files", "--stage", "-z", "--", *required)
+    entries = {}
+    for record in filter(None, raw.split(b"\0")):
+        fields, raw_path = record.split(b"\t", 1)
+        mode, oid, stage = fields.split()
+        path = raw_path.decode("utf-8", errors="surrogateescape")
+        if stage != b"0":
+            raise ValueError(f"{path}: unresolved index entry (stage {stage.decode('ascii', errors='replace')})")
+        if mode not in (b"100644", b"100755"):
+            raise ValueError(f"{path}: staged entry must be a regular file")
+        if required.get(path) and mode != b"100755":
+            raise ValueError(f"{path}: staged entry must be executable (mode 100755)")
+        entries[path] = oid.decode("ascii")
+    blobs = {}
+    for relpath in required:
+        oid = entries.get(relpath)
+        if not oid:
+            raise ValueError(f"{relpath}: missing from Git index")
+        blobs[relpath] = git_run(git_root, "cat-file", "blob", oid)
+    try:
+        lock_text = blobs[LOCK_RELPATH].decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{LOCK_RELPATH}: staged blob is not valid UTF-8") from error
+    return lock_text, blobs[ODIN_PATH_RELPATH]
+
+
+def load_inputs(project_root, *, staged):
+    if staged:
+        return load_staged_inputs(project_root)
+    try:
+        lock_text = read_regular_bytes(project_root / LOCK_RELPATH, LOCK_RELPATH).decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{LOCK_RELPATH}: file is not valid UTF-8") from error
+    return lock_text, read_regular_bytes(project_root / ODIN_PATH_RELPATH, ODIN_PATH_RELPATH, executable=True)
+
+
+def validate_lock(lock_text, odin_path_data):
+    try:
+        lock = json.loads(lock_text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{LOCK_RELPATH}: invalid JSON: {error}") from error
+    if not isinstance(lock, dict) or lock.get("schema") != 1 or lock.get("platform") != "aarch64-darwin":
+        raise ValueError(f"{LOCK_RELPATH}: requires schema 1 and platform aarch64-darwin")
+
+    odin, llvm = lock.get("odin"), lock.get("llvm")
     if not isinstance(odin, dict) or not isinstance(llvm, dict):
-        raise ValueError("toolchain.lock.json must define odin and llvm objects")
+        raise ValueError(f"{LOCK_RELPATH}: must define odin and llvm objects")
+
     for field in ("version", "commit", "repository", "archive", "url", "sha256", "llvm_major"):
         value = odin.get(field)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"odin: missing nonempty {field}")
-    if not re.fullmatch(r"[0-9a-f]{40}", odin["commit"]):
+    if not HEX40_RE.fullmatch(odin["commit"]):
         raise ValueError("odin: commit must be a 40-character lowercase SHA")
-    if not odin["url"].startswith("https://"):
-        raise ValueError("odin: url must use HTTPS")
-    if not re.fullmatch(r"[0-9a-f]{64}", odin["sha256"]):
+    if not REPO_RE.fullmatch(odin["repository"]):
+        raise ValueError("odin: repository must be owner/name")
+    expected_archive = f"Odin-{odin['commit']}.tar.gz"
+    if odin["archive"] != expected_archive:
+        raise ValueError(f"odin: archive must be {expected_archive}")
+    expected_url = f"https://codeload.github.com/{odin['repository']}/tar.gz/{odin['commit']}"
+    if not odin["url"].startswith("https://") or odin["url"] != expected_url:
+        raise ValueError(f"odin: url must match {expected_url}")
+    if not HEX64_RE.fullmatch(odin["sha256"]):
         raise ValueError("odin: sha256 must be 64 lowercase hex digits")
-    for field in ("provider", "formula", "lld_formula", "major", "min_version", "repository"):
-        value = llvm.get(field)
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"llvm: missing nonempty {field}")
-    if odin["llvm_major"] != llvm["major"]:
+    if not MAJOR_RE.fullmatch(odin["llvm_major"]):
+        raise ValueError("odin: llvm_major must be a positive integer string")
+
+    major = llvm.get("major")
+    if llvm.get("provider") != "homebrew" or not isinstance(major, str) or not MAJOR_RE.fullmatch(major):
+        raise ValueError("llvm: requires homebrew provider and positive integer major")
+    if odin["llvm_major"] != major:
         raise ValueError("odin.llvm_major must match llvm.major")
 
-    print(f"odin: pinned {odin['version']} ({odin['commit'][:12]}, sha256 {odin['sha256'][:12]}...)")
-    llvm_bin = os.environ.get("ODIN_FUZZ_LLVM_BIN") or "/opt/homebrew/opt/llvm/bin"
-    inst = installed_llvm_version(llvm_bin)
-    print(f"llvm: Homebrew {llvm['formula']}/{llvm['lld_formula']} >= {llvm['min_version']} (major {llvm['major']}; installed {inst or 'not found'})")
+    runtime_mins = llvm.get("runtime_min_versions")
+    if not isinstance(runtime_mins, dict) or not runtime_mins:
+        raise ValueError("llvm: runtime_min_versions must be a nonempty object")
+    for min_major, min_ver in runtime_mins.items():
+        if not isinstance(min_major, str) or not MAJOR_RE.fullmatch(min_major):
+            raise ValueError(f"llvm.runtime_min_versions: invalid major key {min_major!r}")
+        if str(version_tuple(min_ver)[0]) != min_major:
+            raise ValueError(f"llvm.runtime_min_versions: {min_ver} does not match major {min_major}")
+    if major not in runtime_mins:
+        raise ValueError(f"llvm.runtime_min_versions: missing entry for active major {major}")
+    active_runtime_min = runtime_mins[major]
+
+    pins = llvm.get("pins")
+    if not isinstance(pins, dict) or any(key not in pins for key in LLVM_COORDINATED_KEYS):
+        raise ValueError(f"llvm.pins: must define {', '.join(LLVM_COORDINATED_KEYS)}")
+    validated_pins = {}
+    for key, pin in pins.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(pin, dict):
+            raise ValueError(f"llvm.pins.{key}: must be an object")
+        formula, version, revision = pin.get("formula"), pin.get("version"), pin.get("revision")
+        if not isinstance(formula, str) or not FORMULA_RE.fullmatch(formula):
+            raise ValueError(f"llvm.pins.{key}: invalid Homebrew formula name {formula!r}")
+        ver_tuple = version_tuple(version)
+        if not is_strict_int(revision) or revision < 0:
+            raise ValueError(f"llvm.pins.{key}: revision must be a nonnegative integer")
+        if key in LLVM_COORDINATED_KEYS:
+            if str(ver_tuple[0]) != major:
+                raise ValueError(f"llvm.pins.{key}: version {version} does not match llvm.major {major}")
+            if ver_tuple < version_tuple(active_runtime_min):
+                raise ValueError(
+                    f"llvm.pins.{key}: pinned version {version} is below runtime minimum {active_runtime_min}"
+                )
+        validated_pins[key] = {"formula": formula, "version": version, "revision": revision}
+
+    # Verify tool/odin-path against its reviewed selector digest and focused lock declarations.
+    if isinstance(odin_path_data, bytes):
+        odin_path_bytes = odin_path_data
+        try:
+            odin_path_text = odin_path_data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{ODIN_PATH_RELPATH}: not valid UTF-8") from error
+    elif isinstance(odin_path_data, str):
+        odin_path_text = odin_path_data
+        odin_path_bytes = odin_path_data.encode("utf-8")
+    else:
+        raise ValueError(f"{ODIN_PATH_RELPATH}: unexpected input type")
+
+    selector_sha256 = hashlib.sha256(odin_path_bytes).hexdigest()
+    if selector_sha256 != ODIN_PATH_SHA256:
+        raise ValueError(
+            f"drift: {ODIN_PATH_RELPATH} sha256 ({selector_sha256}) != verified selector ({ODIN_PATH_SHA256})"
+        )
+
+    short_commit = odin["commit"][:7]
+    llvm_pin, lld_pin = validated_pins["llvm"], validated_pins["lld"]
+    declarations = [
+        ("odin.commit", f"REV = '{odin['commit']}'"),
+        ("odin.sha256", f"SOURCE = '{odin['sha256']}'"),
+        ("odin.url", f"https://codeload.github.com/{odin['repository']}/tar.gz/{{REV}}"),
+        ("odin/llvm root", f"'{odin['version']}-{short_commit}-llvm-{llvm_pin['version']}-macos-arm64'"),
+        ("odin.commit[:7]", f"""CPPFLAGS='-DGIT_SHA="{short_commit}"'"""),
+        ("llvm.pins.llvm.formula", f"LLVM = '/opt/homebrew/opt/{llvm_pin['formula']}/bin/llvm-config'"),
+        ("llvm.pins.lld.formula", f"LLD = '/opt/homebrew/opt/{lld_pin['formula']}/bin/ld64.lld'"),
+        ("llvm.pins.llvm.version", f"(LLVM, '{llvm_pin['version']}')"),
+        ("llvm.pins.lld.version", f"(LLD, 'Homebrew LLD {lld_pin['version']}')"),
+    ]
+    dev_match = DEV_VERSION_RE.fullmatch(odin["version"])
+    if dev_match:
+        declarations.append(("odin.version", f"'GIT_DATE={dev_match.group(1)}'"))
+    for field, expected in declarations:
+        if expected not in odin_path_text:
+            raise ValueError(f"drift: {LOCK_RELPATH} {field} does not match {ODIN_PATH_RELPATH}")
+
+    return {"odin": odin, "llvm_major": major, "runtime_min_versions": runtime_mins, "pins": validated_pins}
+
+
+def classify_homebrew_pin(key, pin, latest_version, latest_revision, llvm_major):
+    pinned_version, pinned_revision = pin["version"], pin["revision"]
+    if latest_version == pinned_version and latest_revision == pinned_revision:
+        return "match", f"current ({pinned_version} revision {pinned_revision})"
+    if key in LLVM_COORDINATED_KEYS:
+        if latest_version == pinned_version:
+            return (
+                "hold",
+                f"hold - revision-only rebuild available ({latest_version} revision {latest_revision}; "
+                f"pinned {pinned_version} revision {pinned_revision}; "
+                f"coordinated Odin rebuild and LLVM instrumentation verification required)",
+            )
+        if str(version_tuple(latest_version)[0]) != llvm_major:
+            return (
+                "hold",
+                f"hold - major version {latest_version} revision {latest_revision} available "
+                f"(pinned {pinned_version} revision {pinned_revision}; "
+                f"held on Odin LLVM major {llvm_major} and instrumentation compatibility)",
+            )
+        return (
+            "hold",
+            f"hold - version {latest_version} revision {latest_revision} available "
+            f"(pinned {pinned_version} revision {pinned_revision}; "
+            f"coordinated Odin rebuild and LLVM instrumentation verification required)",
+        )
+    kind = "revision-only rebuild" if latest_version == pinned_version else "update"
+    return (
+        "update",
+        f"{kind} available ({latest_version} revision {latest_revision}; "
+        f"pinned {pinned_version} revision {pinned_revision})",
+    )
+
+
+def main(argv=None, *, fetcher=fetch_json):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project", nargs="?", type=Path, default=None, help="repository root (defaults to this checkout)")
+    parser.add_argument("--offline", action="store_true", help="validate pins without network requests")
+    parser.add_argument("--staged", action="store_true", help="read inputs strictly from Git index blobs")
+    args = parser.parse_args(argv)
+
+    project_root = args.project if args.project is not None else ROOT
+    lock_text, odin_path_bytes = load_inputs(project_root, staged=args.staged)
+    validated = validate_lock(lock_text, odin_path_bytes)
+
+    odin = validated["odin"]
+    llvm_major = validated["llvm_major"]
+    runtime_mins = validated["runtime_min_versions"]
+    pins = validated["pins"]
+
+    min_summary = ", ".join(f"LLVM {maj} >= {runtime_mins[maj]}" for maj in sorted(runtime_mins, key=int))
+    source_mode = "staged index" if args.staged else "working tree"
+    print(
+        f"odin: pinned {odin['version']} ({odin['commit'][:12]}, sha256 {odin['sha256'][:12]}..., "
+        f"llvm major {llvm_major})"
+    )
+    print(
+        f"llvm: Homebrew exact pins validated against {ODIN_PATH_RELPATH} ({source_mode}; "
+        f"major {llvm_major}; runtime minimums: {min_summary})"
+    )
+    for pin in pins.values():
+        print(f"homebrew/{pin['formula']}: pinned {pin['version']} revision {pin['revision']}")
+
     if args.offline:
         return 0
 
     failed = False
     try:
-        latest_odin = fetch_latest_tag(odin["repository"])
+        latest_odin = fetch_latest_odin_tag(odin["repository"], fetcher=fetcher)
         status = "current" if latest_odin == odin["version"] else f"upstream available {latest_odin} (review required)"
         print(f"odin: {status}")
     except (OSError, ValueError, KeyError) as error:
-        print(f"odin: update check failed: {error}", file=sys.stderr)
+        print(f"odin: lookup error: {error}", file=sys.stderr)
         failed = True
-    try:
-        latest_llvm = fetch_latest_tag(llvm["repository"])
-        current_tag = f"llvmorg-{inst or llvm['min_version']}"
-        status = "current" if latest_llvm == current_tag else f"upstream available {latest_llvm} (Homebrew formula tracks bottled release)"
-        print(f"llvm: {status}")
-    except (OSError, ValueError, KeyError) as error:
-        print(f"llvm: update check failed: {error}", file=sys.stderr)
-        failed = True
+
+    for key, pin in pins.items():
+        formula = pin["formula"]
+        try:
+            latest_version, latest_revision = fetch_homebrew_formula(formula, fetcher=fetcher)
+            _, status = classify_homebrew_pin(key, pin, latest_version, latest_revision, llvm_major)
+            print(f"homebrew/{formula}: {status}")
+        except (OSError, ValueError, KeyError) as error:
+            print(f"homebrew/{formula}: lookup error: {error}", file=sys.stderr)
+            failed = True
+
     return int(failed)
 
 

@@ -12,10 +12,22 @@
   },
   "llvm": {
     "provider": "homebrew",
-    "formula": "llvm",
-    "lld_formula": "lld",
     "major": "23",
-    "min_version": "23.1.7",
-    "repository": "llvm/llvm-project"
+    "runtime_min_versions": {
+      "22": "22.1.8",
+      "23": "23.1.7"
+    },
+    "pins": {
+      "llvm": {
+        "formula": "llvm",
+        "version": "23.1.8",
+        "revision": 0
+      },
+      "lld": {
+        "formula": "lld",
+        "version": "23.1.8",
+        "revision": 0
+      }
+    }
   }
 }

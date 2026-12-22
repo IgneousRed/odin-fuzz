@@ -1,4 +1,6 @@
 #!/bin/sh
 set -eu
+export GIT_NO_LAZY_FETCH=1
 root=$(git rev-parse --show-toplevel)
-exec python3 -I "$root/tool/check-publication" --staged
+python3 -I "$root/tool/check-publication" --staged
+exec python3 -I "$root/tool/check-deps" --offline --staged

@@ -28,7 +28,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 FORMAT_VERSION = 3
 DEFAULT_BUDGET = 30.0
 DEFAULT_THREAD_COUNT = 2

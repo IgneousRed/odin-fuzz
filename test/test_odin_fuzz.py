@@ -1433,7 +1433,7 @@ main :: proc() {
 
         # 1. Offline toolchain lock pin check succeeds without network.
         lock_check = subprocess.run(
-            [sys.executable, str(ROOT / "tool" / "check-deps"), "--offline"],
+            [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline"],
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(lock_check.returncode, 0, lock_check.stdout + lock_check.stderr)
@@ -1515,6 +1515,310 @@ main :: proc() {
                 with mock.patch.dict(os.environ, {**env_ok, "ODIN_FUZZ_SCANNER": str(bad_scan)}, clear=False):
                     with self.assertRaises(odin_fuzz.ToolError):
                         odin_fuzz.scanner(chain, thread_count=1)
+
+    def test_check_deps_offline_staged_and_provider_checks(self):
+        import contextlib
+        import importlib.machinery
+        import importlib.util
+        import io
+
+        loader = importlib.machinery.SourceFileLoader("check_deps_mod", str(ROOT / "tool" / "check-deps"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        check_deps = importlib.util.module_from_spec(spec)
+        loader.exec_module(check_deps)
+
+        lock_text = (ROOT / "toolchain.lock.json").read_text(encoding="utf-8")
+        odin_path_text = (ROOT / "tool" / "odin-path").read_text(encoding="utf-8")
+        lock_data = json.loads(lock_text)
+
+        # 1. Offline mode ignores ambient overrides and needs no installed compiler or PATH.
+        hostile_env = {
+            "PATH": "",
+            "ODIN": "/nonexistent/odin",
+            "ODIN_ROOT": "/nonexistent/odin-root",
+            "ODIN_FUZZ_LLVM_BIN": "/nonexistent/llvm/bin",
+            "ODIN_FUZZ_LLD_BIN": "/nonexistent/lld/bin",
+            "SDKROOT": "/nonexistent/MacOSX.sdk",
+            "DEVELOPER_DIR": "/nonexistent/clt",
+        }
+        offline = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline"],
+            env=hostile_env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+        self.assertIn("runtime minimums: LLVM 22 >= 22.1.8, LLVM 23 >= 23.1.7", offline.stdout)
+        self.assertIn("homebrew/llvm: pinned 23.1.8 revision 0", offline.stdout)
+        self.assertIn("homebrew/lld: pinned 23.1.8 revision 0", offline.stdout)
+
+        # 2. Drift, selector SHA256 & source identity validation against tool/odin-path fails closed.
+        bad_cases = [
+            (json.dumps({**lock_data, "odin": {**lock_data["odin"], "commit": "0" * 40}}), odin_path_text),
+            (json.dumps({**lock_data, "odin": {**lock_data["odin"], "sha256": "1" * 64}}), odin_path_text),
+            (json.dumps({**lock_data, "odin": {**lock_data["odin"], "repository": "evil/Odin", "url": f"https://codeload.github.com/evil/Odin/tar.gz/{lock_data['odin']['commit']}"}}), odin_path_text),
+            (json.dumps({**lock_data, "llvm": {**lock_data["llvm"], "pins": {**lock_data["llvm"]["pins"], "llvm": {"formula": "llvm", "version": "23.1.7", "revision": 0}}}}), odin_path_text),
+            (json.dumps({**lock_data, "llvm": {**lock_data["llvm"], "pins": {**lock_data["llvm"]["pins"], "lld": {"formula": "lld", "version": "23.1.7", "revision": 0}}}}), odin_path_text),
+            (json.dumps({**lock_data, "llvm": {**lock_data["llvm"], "pins": {**lock_data["llvm"]["pins"], "llvm": {"formula": "llvm", "version": "23.1.8", "revision": True}}}}), odin_path_text),
+            (json.dumps({**lock_data, "llvm": {**lock_data["llvm"], "pins": {**lock_data["llvm"]["pins"], "llvm": {"formula": "llvm", "version": "23.1.6", "revision": 0}}}}), odin_path_text),
+            (lock_text, odin_path_text.replace("codeload.github.com/odin-lang/Odin", "codeload.github.com/other/Odin")),
+            (lock_text, odin_path_text.replace("Homebrew LLD 23.1.8", "Homebrew LLD 23.1.7")),
+            (lock_text, odin_path_text.replace("GIT_DATE=2026-12", "GIT_DATE=2026-11")),
+            (lock_text, odin_path_text + "# tampered selector\n"),
+        ]
+        for bad_lock, bad_script in bad_cases:
+            with self.assertRaises(ValueError):
+                check_deps.validate_lock(bad_lock, bad_script)
+
+        # 3. --offline --staged uses only Git index blobs, catches partial staging, and enforces GIT_NO_LAZY_FETCH=1.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["/usr/bin/git", "init", "-q", str(repo)], check=True)
+            (repo / "tool").mkdir()
+            (repo / ".githooks").mkdir()
+            (repo / "toolchain.lock.json").write_text(lock_text, encoding="utf-8")
+            (repo / "tool" / "odin-path").write_text(odin_path_text, encoding="utf-8")
+            (repo / "tool" / "odin-path").chmod(0o755)
+            for rel in ("LICENSE", ".gitignore", ".gitattributes", "tool/check-publication", "tool/check-deps", ".githooks/pre-commit"):
+                dst = repo / rel
+                dst.write_bytes((ROOT / rel).read_bytes())
+                if rel.startswith(("tool/", ".githooks/")):
+                    dst.chmod(0o755)
+            disp_index = Path(td) / "disposable.index"
+            git_setup_env = {**os.environ, "GIT_INDEX_FILE": str(disp_index)}
+            git_env = {**hostile_env, "GIT_INDEX_FILE": str(disp_index)}
+            staged_files = [
+                "LICENSE", ".gitignore", ".gitattributes",
+                "toolchain.lock.json", "tool/odin-path",
+            ]
+            subprocess.run(["/usr/bin/git", "-C", str(repo), "add", *staged_files], env=git_setup_env, check=True)
+
+            # Corrupt worktree after staging; --staged must still pass using index blobs and modes only.
+            (repo / "toolchain.lock.json").write_text("{broken", encoding="utf-8")
+            (repo / "tool" / "odin-path").write_text("not python (", encoding="utf-8")
+            (repo / "tool" / "odin-path").chmod(0o644)
+            ok_staged = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline", "--staged", str(repo)],
+                env=git_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(ok_staged.returncode, 0, ok_staged.stdout + ok_staged.stderr)
+            self.assertEqual(ok_staged.stderr, "")
+            self.assertIn("staged index", ok_staged.stdout)
+
+            # Verify GIT_NO_LAZY_FETCH=1 is forced (overriding ambient 0) for direct staged checks and pre-commit hook.
+            fake_bin = Path(td) / "bin"
+            fake_bin.mkdir()
+            git_log = Path(td) / "git-lazy.log"
+            git_shim = fake_bin / "git"
+            git_shim.write_text(
+                "#!/bin/sh\n"
+                'printf "%s|%s\\n" "${GIT_NO_LAZY_FETCH-unset}" "$*" >> "$GIT_LAZY_LOG"\n'
+                'exec /usr/bin/git "$@"\n',
+                encoding="utf-8",
+            )
+            git_shim.chmod(0o755)
+            shim_env = {
+                "PATH": f"{fake_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+                "HOME": os.environ.get("HOME", td),
+                "GIT_INDEX_FILE": str(disp_index),
+                "GIT_NO_LAZY_FETCH": "0",
+                "GIT_LAZY_LOG": str(git_log),
+            }
+            for label, cmd, cwd in (
+                ("check-deps", [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline", "--staged", str(repo)], None),
+                ("check-publication", [sys.executable, "-I", str(ROOT / "tool" / "check-publication"), "--staged", str(repo)], None),
+                ("pre-commit", ["/bin/sh", str(repo / ".githooks" / "pre-commit")], repo),
+            ):
+                git_log.write_text("", encoding="utf-8")
+                res = subprocess.run(cmd, cwd=cwd, env=shim_env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stdout}{res.stderr}")
+                lines = [line for line in git_log.read_text(encoding="utf-8").splitlines() if line]
+                self.assertTrue(lines, f"{label}: expected logged git invocations")
+                for line in lines:
+                    self.assertTrue(line.startswith("1|"), f"{label}: missing GIT_NO_LAZY_FETCH=1 in {line}")
+                self.assertTrue(any("cat-file" in line for line in lines), f"{label}: expected cat-file call")
+
+            # Real Git partial-clone promisor check: missing indexed blob must fail closed without invoking uploadpack.
+            promisor_repo = Path(td) / "promisor-repo"
+            promisor_repo.mkdir()
+            subprocess.run(["/usr/bin/git", "init", "-q", str(promisor_repo)], check=True)
+            (promisor_repo / "tool").mkdir()
+            for rel in staged_files:
+                dst = promisor_repo / rel
+                dst.write_bytes((ROOT / rel).read_bytes())
+                if rel == "tool/odin-path":
+                    dst.chmod(0o755)
+            promisor_index = Path(td) / "promisor.index"
+            promisor_setup_env = {**os.environ, "GIT_INDEX_FILE": str(promisor_index)}
+            subprocess.run(["/usr/bin/git", "-C", str(promisor_repo), "add", *staged_files], env=promisor_setup_env, check=True)
+            lock_oid = subprocess.check_output(
+                ["/usr/bin/git", "-C", str(promisor_repo), "ls-files", "--stage", "--", "toolchain.lock.json"],
+                env=promisor_setup_env, text=True,
+            ).split()[1]
+            marker = Path(td) / "lazy-fetch-attempted"
+            uploadpack = Path(td) / "fake-upload-pack"
+            uploadpack.write_text(f"#!/bin/sh\necho fetched > {marker}\nexit 1\n", encoding="utf-8")
+            uploadpack.chmod(0o755)
+            for cfg in (
+                ["config", "core.repositoryformatversion", "1"],
+                ["config", "extensions.partialClone", "origin"],
+                ["config", "remote.origin.url", str(repo)],
+                ["config", "remote.origin.promisor", "true"],
+                ["config", "remote.origin.uploadpack", str(uploadpack)],
+            ):
+                subprocess.run(["/usr/bin/git", "-C", str(promisor_repo), *cfg], check=True)
+            obj_path = promisor_repo / ".git" / "objects" / lock_oid[:2] / lock_oid[2:]
+            obj_path.chmod(0o644)
+            obj_path.unlink()
+            promisor_env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": os.environ.get("HOME", td),
+                "GIT_INDEX_FILE": str(promisor_index),
+                "GIT_NO_LAZY_FETCH": "0",
+            }
+            for cmd in (
+                [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline", "--staged", str(promisor_repo)],
+                [sys.executable, "-I", str(ROOT / "tool" / "check-publication"), "--staged", str(promisor_repo)],
+            ):
+                missing_res = subprocess.run(cmd, env=promisor_env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(missing_res.returncode, 2, missing_res.stdout + missing_res.stderr)
+            self.assertFalse(marker.exists(), "lazy Git fetch was attempted despite GIT_NO_LAZY_FETCH=1")
+
+            # Partial staging: stage older tool/odin-path (23.1.7) while lock is 23.1.8 in index, even with valid worktree.
+            stale_odin_path = odin_path_text.replace("23.1.8", "23.1.7")
+            (repo / "tool" / "odin-path").write_text(stale_odin_path, encoding="utf-8")
+            (repo / "tool" / "odin-path").chmod(0o755)
+            subprocess.run(["/usr/bin/git", "-C", str(repo), "add", "tool/odin-path"], env=git_setup_env, check=True)
+            (repo / "toolchain.lock.json").write_text(lock_text, encoding="utf-8")
+            (repo / "tool" / "odin-path").write_text(odin_path_text, encoding="utf-8")
+            bad_partial = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline", "--staged", str(repo)],
+                env=git_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(bad_partial.returncode, 2, bad_partial.stdout + bad_partial.stderr)
+            self.assertIn("drift:", bad_partial.stderr)
+
+            # Non-executable tool/odin-path must fail closed in both staged (100644) and working checks,
+            # while toolchain.lock.json remains an ordinary non-executable regular file.
+            (repo / "tool" / "odin-path").chmod(0o644)
+            subprocess.run(["/usr/bin/git", "-C", str(repo), "add", "tool/odin-path"], env=git_setup_env, check=True)
+            (repo / "tool" / "odin-path").chmod(0o755)
+            bad_staged_mode = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline", "--staged", str(repo)],
+                env=git_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(bad_staged_mode.returncode, 2, bad_staged_mode.stdout + bad_staged_mode.stderr)
+            self.assertIn("executable", bad_staged_mode.stderr)
+            ok_work_mode = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline", str(repo)],
+                env=hostile_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(ok_work_mode.returncode, 0, ok_work_mode.stdout + ok_work_mode.stderr)
+            (repo / "tool" / "odin-path").chmod(0o644)
+            bad_work_mode = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tool" / "check-deps"), "--offline", str(repo)],
+                env=hostile_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(bad_work_mode.returncode, 2, bad_work_mode.stdout + bad_work_mode.stderr)
+            self.assertIn("executable", bad_work_mode.stderr)
+
+            # Publication guard blocks personal paths, .private/ pointers and agent-workflow leaks
+            # while allowing portable examples and self-checking tool/check-publication without false findings.
+            subprocess.run(["/usr/bin/git", "-C", str(repo), "add", "tool/check-publication"], env=git_setup_env, check=True)
+            (repo / "portable.txt").write_text("example: /Users/example/work /Users/shared/bin\n", encoding="utf-8")
+            subprocess.run(["/usr/bin/git", "-C", str(repo), "add", "portable.txt"], env=git_setup_env, check=True)
+            ok_pub = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tool" / "check-publication"), "--staged", str(repo)],
+                env=git_setup_env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(ok_pub.returncode, 0, ok_pub.stdout + ok_pub.stderr)
+            for payload, expected_err in (
+                ("/Users/" + "alice/repo\n", "personal machine path"),
+                (".private/" + "AGENTS.md\n", "private pointer"),
+                ("cross-" + "thread\n", "personal agent-workflow leak"),
+            ):
+                (repo / "leak.txt").write_text(payload, encoding="utf-8")
+                subprocess.run(["/usr/bin/git", "-C", str(repo), "add", "leak.txt"], env=git_setup_env, check=True)
+                bad_pub = subprocess.run(
+                    [sys.executable, "-I", str(ROOT / "tool" / "check-publication"), "--staged", str(repo)],
+                    env=git_setup_env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(bad_pub.returncode, 1, payload)
+                self.assertIn(expected_err, bad_pub.stderr)
+
+        # 4. Simulated online provider responses (no network; compares declared pins, not installed tools).
+        def run_online(responses):
+            seen_urls = []
+
+            def fake_fetcher(url, headers=None):
+                seen_urls.append(url)
+                item = responses[url]
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = check_deps.main([], fetcher=fake_fetcher)
+            return code, out.getvalue(), err.getvalue(), seen_urls
+
+        odin_url = "https://api.github.com/repos/odin-lang/Odin/releases/latest"
+        llvm_url = "https://formulae.brew.sh/api/formula/llvm.json"
+        lld_url = "https://formulae.brew.sh/api/formula/lld.json"
+
+        # 4a. Exact match across Odin, Homebrew llvm, and Homebrew lld (no GitHub llvm-project call).
+        code, out, err, urls = run_online({
+            odin_url: {"tag_name": "dev-2026-12"},
+            llvm_url: {"name": "llvm", "versions": {"stable": "23.1.8"}, "revision": 0},
+            lld_url: {"name": "lld", "versions": {"stable": "23.1.8"}, "revision": 0},
+        })
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(err, "")
+        self.assertEqual(urls, [odin_url, llvm_url, lld_url])
+        self.assertIn("odin: current", out)
+        self.assertIn("homebrew/llvm: current (23.1.8 revision 0)", out)
+        self.assertIn("homebrew/lld: current (23.1.8 revision 0)", out)
+
+        # 4b. Revision-only rebuild on llvm while lld matches -> independent coordinated hold vs match.
+        code, out, err, _ = run_online({
+            odin_url: {"tag_name": "dev-2026-12"},
+            llvm_url: {"name": "llvm", "versions": {"stable": "23.1.8"}, "revision": 1},
+            lld_url: {"name": "lld", "versions": {"stable": "23.1.8"}, "revision": 0},
+        })
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(err, "")
+        self.assertIn("homebrew/llvm: hold - revision-only rebuild available (23.1.8 revision 1; pinned 23.1.8 revision 0;", out)
+        self.assertIn("homebrew/lld: current (23.1.8 revision 0)", out)
+
+        # 4c. Major version change on llvm and patch change on lld -> distinct holds.
+        code, out, err, _ = run_online({
+            odin_url: {"tag_name": "dev-2027-01"},
+            llvm_url: {"name": "llvm", "versions": {"stable": "24.1.0"}, "revision": 0},
+            lld_url: {"name": "lld", "versions": {"stable": "23.1.9"}, "revision": 0},
+        })
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("odin: upstream available dev-2027-01", out)
+        self.assertIn("homebrew/llvm: hold - major version 24.1.0 revision 0 available", out)
+        self.assertIn("homebrew/lld: hold - version 23.1.9 revision 0 available", out)
+
+        # 4d. Lookup error on lld returns nonzero while llvm still reports independently.
+        code, out, err, _ = run_online({
+            odin_url: {"tag_name": "dev-2026-12"},
+            llvm_url: {"name": "llvm", "versions": {"stable": "23.1.8"}, "revision": 0},
+            lld_url: OSError("simulated timeout"),
+        })
+        self.assertEqual(code, 1)
+        self.assertIn("homebrew/llvm: current (23.1.8 revision 0)", out)
+        self.assertIn("homebrew/lld: lookup error: simulated timeout", err)
+
+        # 4e. Invalid/boolean revision fails closed with nonzero lookup error.
+        code, out, err, _ = run_online({
+            odin_url: {"tag_name": "dev-2026-12"},
+            llvm_url: {"name": "llvm", "versions": {"stable": "23.1.8"}, "revision": True},
+            lld_url: {"name": "lld", "versions": {"stable": "23.1.8"}, "revision": 0},
+        })
+        self.assertEqual(code, 1)
+        self.assertIn("homebrew/llvm: lookup error:", err)
+        self.assertIn("homebrew/lld: current (23.1.8 revision 0)", out)
 
     def test_explore_thread_count_option_validation_and_forwarding(self):
         from unittest import mock

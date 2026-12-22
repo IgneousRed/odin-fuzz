@@ -12,10 +12,10 @@ import tempfile
 
 REV = '709b1cf510c95f4890976aae2f57e06e2efde230'
 SOURCE = 'c8a856c67d07dbc7990b965fa6cf39b9843a3af1883db466da9dfeffd2ae562f'
-TREE = '2f99c6d1eb72cd6912f83da2dafde25654ab204cb032945b5c00a15b8eb69186'
+TREE = 'edc6848339d9917d3e0b6e0965b5a9cccf154870b0a22f9aa79ca4753848f653'
 POOL = Path.home() / '.local/share/dev-pool/odin'
 ARCHIVE = POOL / 'archives' / SOURCE / f'Odin-{REV}.tar.gz'
-ROOT = POOL / 'dev-2026-12-709b1cf-llvm-23.1.7-macos-arm64' / 'toolchain'
+ROOT = POOL / 'dev-2026-12-709b1cf-llvm-23.1.8-macos-arm64' / 'toolchain'
 CLT = '/Library/Developer/CommandLineTools'
 LLVM = '/opt/homebrew/opt/llvm/bin/llvm-config'
 LLD = '/opt/homebrew/opt/lld/bin/ld64.lld'
@@ -105,7 +105,7 @@ def main():
                CXX='/usr/bin/clang++', CPPFLAGS='-DGIT_SHA="709b1cf"', LLVM_CONFIG=LLVM)
     if os.uname().machine != 'arm64' or not Path(env['SDKROOT']).is_dir():
         raise ValueError('requires Apple Silicon and Apple Command Line Tools with SDK 27.2')
-    for exe, version in [(LLVM, '23.1.7'), (LLD, 'Homebrew LLD 23.1.7')]:
+    for exe, version in [(LLVM, '23.1.8'), (LLD, 'Homebrew LLD 23.1.8')]:
         if not os.access(exe, os.X_OK) or subprocess.check_output(
                 [exe, '--version'], env=env, text=True).strip() != version:
             raise ValueError(f'requires {version} at {exe}; check brew install llvm lld')

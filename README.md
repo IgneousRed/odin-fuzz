@@ -16,7 +16,7 @@ One-time system prerequisites (no third-party Python packages, credentials, sibl
 
 1. **Apple Silicon macOS (`aarch64-darwin`)** with Xcode Command Line Tools (`xcode-select --install`, providing `/usr/bin/sandbox-exec` and `xcrun --show-sdk-path`).
 2. **Python 3.9+** (standard library only; e.g. macOS or Homebrew `python3`).
-3. **Homebrew `llvm` and `lld`** (`brew install llvm lld`, LLVM 23.1.7+ / LLD 23.1.7+; LLVM 22.1.8+ is required on macOS 27+ for AddressSanitizer startup) and a **matching Odin compiler** whose `odin report` LLVM backend matches the installed non-Apple LLVM major version:
+3. **Homebrew `llvm` and `lld`** (`brew install llvm lld`; runtime minimum LLVM 22.1.8+ or 23.1.7+ on macOS 27+ for AddressSanitizer startup; `./tool/odin-path` and `toolchain.lock.json` pin exact Homebrew `llvm` and `lld` `23.1.8` revision `0`) and a **matching Odin compiler** whose `odin report` LLVM backend matches the installed non-Apple LLVM major version:
    - Run `./tool/dev`, which uses `./tool/odin-path` to reuse or build the verified Odin source release locked in `toolchain.lock.json` (`dev-2026-12` at `709b1cf510c95f4890976aae2f57e06e2efde230`, built against `/opt/homebrew/opt/llvm/bin/llvm-config` and Apple CLT `CXX=/usr/bin/clang++`) in the durable shared pool `${XDG_DATA_HOME:-$HOME/.local/share}/dev-pool/odin`, with `/opt/homebrew/opt/lld/bin` and `/opt/homebrew/opt/llvm/bin` first on `PATH`.
    - Or supply your own compatible `odin` + matching LLVM `bin/` via `--odin` / `ODIN` and `ODIN_FUZZ_LLVM_BIN` / `ODIN_FUZZ_LLD_BIN` / `PATH`.
 
@@ -52,7 +52,7 @@ Common options:
 - `--work-dir /path/to/output`: override output root (defaults to `<project>/.work/odin-fuzz/`).
 - `--corpus-dir /path/to/corpus`: persistent directory on `explore` to load prior coverage-winning cases and save newly discovered cases.
 - `--exclude <relpath>` (repeatable on `scan`/`explore`): exclude a project-relative file or directory without editing the target project.
-- `--budget SECONDS` (default `30`), `--seed N` (default `1`), `--max-cases N` (`0` uses `--budget`), `--timeout SECONDS` (default `2.0` per step), `--thread-count N` (default `2`, positive integer on `scan` and `explore`; pass `--thread-count 1` per invocation to compile scanner and target apps with `-thread-count:1`).
+- `--budget SECONDS` (default `30`), `--seed N` (default `1`), `--max-cases N` (`0` uses `--budget`), `--timeout SECONDS` (default `2.0` per step), `--thread-count N` (default `2`, positive integer on `scan` and `explore` to pass `-thread-count:N` to Odin builds).
 
 | Exit code | Meaning |
 | --- | --- |
@@ -74,12 +74,9 @@ Run verification commands through `./tool/dev` (reuses the verified shared Odin 
 ./tool/dev python3 -B test/test_odin_fuzz.py -v
 ```
 
-Before every commit, run the standalone publication audit; run the read-only dependency freshness check (`./tool/check-deps`, or `--offline` for pin validation without network access) only for dependency changes, requested maintenance, or required release preparation:
+Activate `.githooks/pre-commit` with `git config core.hooksPath .githooks` to audit the staged tree automatically. If it is inactive, run `python3 -I tool/check-publication --staged` and `python3 -I tool/check-deps --offline --staged` before committing.
 
-```sh
-python3 -I tool/check-publication --staged
-./tool/check-deps
-```
+Run `./tool/check-deps` only for dependency changes, requested maintenance or required release preparation. Use `--offline` (or `--offline --staged`) for local pin validation without network access.
 
 ## License
 
